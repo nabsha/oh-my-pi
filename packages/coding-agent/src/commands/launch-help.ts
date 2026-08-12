@@ -86,6 +86,10 @@ export const launchHelp = {
 			description: "Load an extension file (can be used multiple times)",
 			multiple: true,
 		}),
+		"trusted-extension": Flags.string({
+			description: "Load an allowlisted extension with managed-session access (repeatable)",
+			multiple: true,
+		}),
 		"no-extensions": Flags.boolean({
 			description: "Disable extension discovery (explicit -e paths still work)",
 		}),
