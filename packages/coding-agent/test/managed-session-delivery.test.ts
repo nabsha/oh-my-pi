@@ -3,12 +3,17 @@ import {
 	type ManagedSessionActivationAdapter,
 	type ManagedSessionActivationContext,
 	type ManagedSessionActivationStageResult,
-	type ManagedSessionLifecycle,
 	ManagedSessionHost,
+	type ManagedSessionLifecycle,
 } from "@oh-my-pi/pi-coding-agent/session/managed-session-host";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-type StageName = "installProtectedBinding" | "injectInitialContext" | "registerWithHub" | "createAgentLoop" | "scheduleFirstTurn";
+type StageName =
+	| "installProtectedBinding"
+	| "injectInitialContext"
+	| "registerWithHub"
+	| "createAgentLoop"
+	| "scheduleFirstTurn";
 
 const ALL_STAGES: StageName[] = [
 	"installProtectedBinding",
@@ -47,11 +52,11 @@ class FakeAdapter implements ManagedSessionActivationAdapter {
 	 */
 	blockStage(stage: StageName): { entered: Promise<void>; release: () => void } {
 		let markEntered!: () => void;
-		const entered = new Promise<void>((resolve) => {
+		const entered = new Promise<void>(resolve => {
 			markEntered = resolve;
 		});
 		let release!: () => void;
-		const gate = new Promise<void>((resolve) => {
+		const gate = new Promise<void>(resolve => {
 			release = resolve;
 		});
 		this.#gates.set(stage, { gate, markEntered });
@@ -143,7 +148,12 @@ describe("ManagedSessionHost activation transaction", () => {
 		const host = createHost(tempDir, adapter);
 		const { sessionRef } = await createDormantSession(host, "attempt-success");
 
-		await host.deliverManagedSessionBinding({ sessionRef, attemptId: "attempt-success", privateBinding, initialContext });
+		await host.deliverManagedSessionBinding({
+			sessionRef,
+			attemptId: "attempt-success",
+			privateBinding,
+			initialContext,
+		});
 
 		expect(adapter.commits).toEqual(ALL_STAGES);
 		expect(adapter.rollbacks).toHaveLength(0);
@@ -177,9 +187,7 @@ describe("ManagedSessionHost activation transaction", () => {
 			// No first turn was scheduled.
 			expect(adapter.firstTurnScheduleCount).toBe(0);
 			// The session remains dormant, with no context/binding/loop published.
-			await expect(
-				host.managedSessionState(sessionRef, `attempt-fail-${failingStage}`),
-			).resolves.toBe("dormant");
+			await expect(host.managedSessionState(sessionRef, `attempt-fail-${failingStage}`)).resolves.toBe("dormant");
 		});
 	}
 
@@ -189,7 +197,12 @@ describe("ManagedSessionHost activation transaction", () => {
 		const host = createHost(tempDir, adapter);
 		const { sessionRef } = await createDormantSession(host, "attempt-repeat");
 
-		await host.deliverManagedSessionBinding({ sessionRef, attemptId: "attempt-repeat", privateBinding, initialContext });
+		await host.deliverManagedSessionBinding({
+			sessionRef,
+			attemptId: "attempt-repeat",
+			privateBinding,
+			initialContext,
+		});
 		expect(adapter.firstTurnScheduleCount).toBe(1);
 
 		// Second delivery for the same owner: no error, no re-run of any stage.
@@ -324,7 +337,17 @@ describe("ManagedSessionHost activation transaction", () => {
 		expect(adapter.hubRows.has(sessionRef)).toBe(false);
 		// Exactly the four stages before the abort point committed, and every one
 		// of them was rolled back, most-recently-committed first.
-		expect(adapter.commits).toEqual(["installProtectedBinding", "injectInitialContext", "registerWithHub", "createAgentLoop"]);
-		expect(adapter.rollbacks).toEqual(["createAgentLoop", "registerWithHub", "injectInitialContext", "installProtectedBinding"]);
+		expect(adapter.commits).toEqual([
+			"installProtectedBinding",
+			"injectInitialContext",
+			"registerWithHub",
+			"createAgentLoop",
+		]);
+		expect(adapter.rollbacks).toEqual([
+			"createAgentLoop",
+			"registerWithHub",
+			"injectInitialContext",
+			"installProtectedBinding",
+		]);
 	});
 });

@@ -9,11 +9,11 @@ import {
 	type ManagedSessionActivationAdapter,
 	type ManagedSessionActivationContext,
 	type ManagedSessionActivationStageResult,
-	type ManagedSessionLifecycle,
 	ManagedSessionHost,
+	type ManagedSessionLifecycle,
 } from "@oh-my-pi/pi-coding-agent/session/managed-session-host";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** Distinctive, non-guessable byte marker so a search for it in disk/export output cannot false-positive on unrelated data. */
@@ -66,9 +66,7 @@ class RealAdapter implements ManagedSessionActivationAdapter {
 
 	constructor(private readonly modelRegistry: ModelRegistry) {}
 
-	async installProtectedBinding(
-		ctx: ManagedSessionActivationContext,
-	): Promise<ManagedSessionActivationStageResult> {
+	async installProtectedBinding(ctx: ManagedSessionActivationContext): Promise<ManagedSessionActivationStageResult> {
 		if (this.installFailure) throw this.installFailure;
 		const session = new AgentSession({
 			agent: new Agent({}),
@@ -195,7 +193,12 @@ describe("managed-session activation redaction", () => {
 			dormant: true,
 		});
 
-		await host.deliverManagedSessionBinding({ sessionRef, attemptId: "attempt-jsonl", privateBinding, initialContext });
+		await host.deliverManagedSessionBinding({
+			sessionRef,
+			attemptId: "attempt-jsonl",
+			privateBinding,
+			initialContext,
+		});
 		disposeAfter.push(adapter.sessions.get(sessionRef)!);
 
 		const raw = readChildSessionRawText(tempDir);
@@ -295,7 +298,9 @@ describe("managed-session activation redaction", () => {
 		using tempDir = TempDir.createSync("@omp-redaction-errors-");
 		const modelRegistry = await createModelRegistry(tempDir);
 		const adapter = new RealAdapter(modelRegistry);
-		adapter.installFailure = new Error(`stage failed while handling attempt for binding of length ${privateBinding.byteLength}`);
+		adapter.installFailure = new Error(
+			`stage failed while handling attempt for binding of length ${privateBinding.byteLength}`,
+		);
 		const host = createHost(tempDir, adapter);
 		const { sessionRef } = await host.createManagedSession({
 			parentSessionRef: "parent-1",
@@ -323,7 +328,11 @@ describe("managed-session activation redaction", () => {
 		// A direct double-install on a bare (but fully real — not mocked) AgentSession
 		// also never echoes the bytes. Its own real, file-backed SessionManager, since
 		// activation above failed before ever constructing one for `sessionRef`.
-		const bareManager = SessionManager.create(tempDir.path(), tempDir.join("bare-sessions"), new FileSessionStorage());
+		const bareManager = SessionManager.create(
+			tempDir.path(),
+			tempDir.join("bare-sessions"),
+			new FileSessionStorage(),
+		);
 		await bareManager.ensureOnDisk();
 		const bareSession = new AgentSession({
 			agent: new Agent({}),
@@ -449,9 +458,18 @@ describe("managed-session activation redaction", () => {
 	it("restoreProtectedBinding rehydrates authority from an owner-only reference, is idempotent, and never re-invokes restore once installed", async () => {
 		using tempDir = TempDir.createSync("@omp-redaction-restore-success-");
 		const modelRegistry = await createModelRegistry(tempDir);
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("restore-sessions"), new FileSessionStorage());
+		const sessionManager = SessionManager.create(
+			tempDir.path(),
+			tempDir.join("restore-sessions"),
+			new FileSessionStorage(),
+		);
 		await sessionManager.ensureOnDisk();
-		const session = new AgentSession({ agent: new Agent({}), sessionManager, settings: Settings.isolated(), modelRegistry });
+		const session = new AgentSession({
+			agent: new Agent({}),
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
 		disposeAfter.push(session);
 
 		let restoreCalls = 0;
@@ -481,8 +499,17 @@ describe("managed-session activation redaction", () => {
 		const modelRegistry = await createModelRegistry(tempDir);
 
 		const makeBareSession = () => {
-			const sessionManager = SessionManager.create(tempDir.path(), tempDir.join(`restore-fail-${Math.random()}`), new FileSessionStorage());
-			const session = new AgentSession({ agent: new Agent({}), sessionManager, settings: Settings.isolated(), modelRegistry });
+			const sessionManager = SessionManager.create(
+				tempDir.path(),
+				tempDir.join(`restore-fail-${Math.random()}`),
+				new FileSessionStorage(),
+			);
+			const session = new AgentSession({
+				agent: new Agent({}),
+				sessionManager,
+				settings: Settings.isolated(),
+				modelRegistry,
+			});
 			disposeAfter.push(session);
 			return session;
 		};
@@ -532,9 +559,18 @@ describe("managed-session activation redaction", () => {
 	it("restoreProtectedBinding shares one restoration and one install across concurrent callers on the same session", async () => {
 		using tempDir = TempDir.createSync("@omp-redaction-restore-concurrent-");
 		const modelRegistry = await createModelRegistry(tempDir);
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("restore-concurrent-sessions"), new FileSessionStorage());
+		const sessionManager = SessionManager.create(
+			tempDir.path(),
+			tempDir.join("restore-concurrent-sessions"),
+			new FileSessionStorage(),
+		);
 		await sessionManager.ensureOnDisk();
-		const session = new AgentSession({ agent: new Agent({}), sessionManager, settings: Settings.isolated(), modelRegistry });
+		const session = new AgentSession({
+			agent: new Agent({}),
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
 		disposeAfter.push(session);
 
 		let restoreCalls = 0;
@@ -561,9 +597,18 @@ describe("managed-session activation redaction", () => {
 	it("clearProtectedBinding invalidates a stale in-flight restoreProtectedBinding via a generation token", async () => {
 		using tempDir = TempDir.createSync("@omp-redaction-restore-clear-race-");
 		const modelRegistry = await createModelRegistry(tempDir);
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("restore-clear-race-sessions"), new FileSessionStorage());
+		const sessionManager = SessionManager.create(
+			tempDir.path(),
+			tempDir.join("restore-clear-race-sessions"),
+			new FileSessionStorage(),
+		);
 		await sessionManager.ensureOnDisk();
-		const session = new AgentSession({ agent: new Agent({}), sessionManager, settings: Settings.isolated(), modelRegistry });
+		const session = new AgentSession({
+			agent: new Agent({}),
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
 		disposeAfter.push(session);
 
 		const deferred = Promise.withResolvers<Uint8Array | undefined>();
