@@ -41,6 +41,17 @@ export interface AgentTranscriptViewerDeps {
 	observers?: SessionObserverRegistry;
 	/** Revive+prompt path for messageable local agents. Lazy to avoid touching the global. */
 	lifecycle?: () => AgentLifecycleManager;
+	/**
+	 * Task 3: managed-session steer path. Supplied by AgentHub only for
+	 * managed rows (session:null/status idle) — those rows have no live
+	 * session for `lifecycle().ensureLive()` to find, so `#submit` would
+	 * otherwise silently drop the text. Zero-arg: `ManagedSessionHost`'s
+	 * underlying `ManagedSessionLifecycle.prompt()` is intentionally
+	 * zero-arg (WIP activation gating), so presence alone signals "steer
+	 * this managed row"; there is nothing further to forward. Rejects
+	 * surface as this viewer's own inline notice, same as the generic path.
+	 */
+	steerManaged?: () => Promise<void>;
 	ui: TUI;
 	getTool?: (name: string) => AgentTool | undefined;
 	/** Whether the active registry entry came from a built-in factory. */
@@ -527,6 +538,24 @@ export class AgentTranscriptViewer implements Component {
 		const id = this.deps.agentId;
 		if (this.deps.remote) {
 			this.deps.remote.chat(id, trimmed);
+			this.deps.requestRender();
+			return;
+		}
+		// Task 3: managed rows (session:null/status idle) have no live session
+		// for `lifecycle().ensureLive()` to find — route them through the
+		// narrow steer callback AgentHub supplies for managed rows instead of
+		// falling into the generic path below, which would silently drop the
+		// text. Every other row (steerManaged undefined) keeps that path.
+		const steerManaged = this.deps.steerManaged;
+		if (steerManaged) {
+			void (async () => {
+				try {
+					await steerManaged();
+				} catch (error) {
+					this.#notice = error instanceof Error ? error.message : String(error);
+				}
+				this.deps.requestRender();
+			})();
 			this.deps.requestRender();
 			return;
 		}

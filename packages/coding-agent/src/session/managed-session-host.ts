@@ -22,6 +22,8 @@
  * implemented, matching the dormant-only posture callers must fall back to.
  */
 
+import * as fsp from "node:fs/promises";
+import * as path from "node:path";
 import { SessionManager } from "./session-manager";
 import { FileSessionStorage, type SessionStorage } from "./session-storage";
 
@@ -36,6 +38,13 @@ export interface CreateManagedSessionOptions {
 	attemptId: string;
 	kind: ManagedSessionKind;
 	dormant: true;
+	/**
+	 * Extension-supplied non-secret label surfaced verbatim as the managed
+	 * session's Hub roster row name. Stable for the lifetime of the session —
+	 * the Hub never derives or rewrites it from transcript content. Optional
+	 * for compatibility with existing callers; defaults to `attemptId`.
+	 */
+	activityLabel?: string;
 }
 
 export interface DeliverManagedSessionBindingOptions {
@@ -64,9 +73,7 @@ export interface ManagedSessionLifecycle {
 }
 
 function dormantRejection(operation: string): Promise<never> {
-	return Promise.reject(
-		new Error(`managed session is dormant: ${operation} is unavailable until activation lands`),
-	);
+	return Promise.reject(new Error(`managed session is dormant: ${operation} is unavailable until activation lands`));
 }
 
 /**
@@ -124,6 +131,165 @@ export interface ManagedSessionActivationStageResult<T = void> {
 }
 
 /**
+ * Everything a {@link ManagedSessionRestoreAdapter} needs to attempt trusted-
+ * owner authority restoration for one persisted `active` managed session
+ * rebuilt after a process restart. `ownerRef` is the same non-secret value
+ * staged by the original activation transaction's Hub-registration stage —
+ * never the raw binding bytes, which are never persisted.
+ */
+export interface ManagedSessionRestoreContext {
+	readonly sessionRef: string;
+	readonly parentSessionRef: string;
+	readonly attemptId: string;
+	readonly ownerRef: string;
+	readonly childManager: SessionManager;
+}
+
+/**
+ * Trusted-extension resume hook invoked once per persisted-`active` managed
+ * session during {@link ManagedSessionHost.restoreFromDisk}. Returns the
+ * reconstructed live lifecycle on success. A thrown error or an `undefined`
+ * return are treated identically by the host: authority could not be
+ * restored, so the session is parked (non-runnable) with an actionable
+ * notice rather than silently resuming or silently vanishing from the
+ * roster. `ManagedSessionHost` never constructs `AgentSession` itself; this
+ * adapter (like `ManagedSessionActivationAdapter`) owns that.
+ */
+export interface ManagedSessionRestoreAdapter {
+	restoreAuthority(ctx: ManagedSessionRestoreContext): Promise<ManagedSessionLifecycle | undefined>;
+}
+
+/** Deterministic, non-secret notice recorded when restart reconstruction cannot restore a session's authority. */
+export const MANAGED_SESSION_RESTORE_FAILED_NOTICE =
+	"managed session authority could not be restored on restart; re-delivery from the owning extension is required";
+
+/** Roster-facing coarse state of one managed session, live or historical. */
+export type ManagedSessionRosterState = "dormant" | "active" | "parked" | "terminated";
+
+/**
+ * Non-secret snapshot of one managed session for Hub projection. Never
+ * carries binding bytes or any other private authority material — exactly
+ * the owner/session/parent/label/state metadata the Hub roster and restart
+ * reconstruction need.
+ */
+export interface ManagedSessionSnapshot {
+	readonly sessionRef: string;
+	readonly parentSessionRef: string;
+	readonly attemptId: string;
+	readonly kind: ManagedSessionKind;
+	readonly activityLabel: string;
+	readonly sessionFile: string | null;
+	readonly createdAt: number;
+	readonly lastActivity: number;
+	readonly state: ManagedSessionRosterState;
+	/** Non-secret owner reference recorded once the session has activated. */
+	readonly ownerRef?: string;
+	/** Deterministic, non-secret notice; set exactly when `state === "parked"`. */
+	readonly notice?: string;
+}
+
+/** On-disk, non-secret sidecar recording exactly the metadata needed to rediscover and reconstruct a managed session. Never the raw binding bytes. */
+interface ManagedSessionSidecar {
+	readonly sessionRef: string;
+	readonly parentSessionRef: string;
+	readonly attemptId: string;
+	readonly kind: ManagedSessionKind;
+	readonly activityLabel: string;
+	readonly sessionFile: string;
+	readonly createdAt: number;
+	lastActivity: number;
+	state: "dormant" | "active" | "terminated";
+	ownerRef?: string;
+}
+
+function sidecarPath(sessionFile: string): string {
+	return `${sessionFile}.managed.json`;
+}
+
+async function writeSidecar(sidecar: ManagedSessionSidecar): Promise<void> {
+	await fsp.writeFile(sidecarPath(sidecar.sessionFile), `${JSON.stringify(sidecar, null, 2)}\n`, "utf8");
+}
+
+function isSidecarState(value: unknown): value is ManagedSessionSidecar["state"] {
+	return value === "dormant" || value === "active" || value === "terminated";
+}
+
+/** Parses and validates a sidecar file; malformed/foreign JSON is treated as absent rather than trusted. */
+async function readSidecar(sessionFile: string): Promise<ManagedSessionSidecar | undefined> {
+	let text: string;
+	try {
+		text = await fsp.readFile(sidecarPath(sessionFile), "utf8");
+	} catch {
+		return undefined;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	if (typeof parsed !== "object" || parsed === null) return undefined;
+	const candidate = parsed as Partial<ManagedSessionSidecar>;
+	if (
+		typeof candidate.sessionRef !== "string" ||
+		typeof candidate.parentSessionRef !== "string" ||
+		typeof candidate.attemptId !== "string" ||
+		candidate.kind !== "yarraway-activity" ||
+		typeof candidate.activityLabel !== "string" ||
+		typeof candidate.sessionFile !== "string" ||
+		typeof candidate.createdAt !== "number" ||
+		typeof candidate.lastActivity !== "number" ||
+		!isSidecarState(candidate.state) ||
+		(candidate.ownerRef !== undefined && typeof candidate.ownerRef !== "string")
+	) {
+		return undefined;
+	}
+	return candidate as ManagedSessionSidecar;
+}
+
+/**
+ * Directory-scan counterpart to `registerPersistedSubagents`: discovers every
+ * managed-session sidecar under `dir` (live or not) so historical rows —
+ * including sessions terminated while still dormant — remain part of the
+ * discoverable persisted roster. This is the "established persisted-history
+ * policy" Task 1's deferred advisory pointed at: an empty dormant child
+ * transcript is never deleted ad hoc; it is retained and surfaced here like
+ * any other parked/terminated persisted session.
+ */
+export async function scanPersistedManagedSessions(
+	cwd: string,
+	sessionDir?: string,
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<ManagedSessionSnapshot[]> {
+	const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
+	let entries: string[];
+	try {
+		entries = (await fsp.readdir(dir)).filter(name => name.endsWith(".managed.json"));
+	} catch {
+		return [];
+	}
+	const results: ManagedSessionSnapshot[] = [];
+	for (const name of entries) {
+		const sessionFile = path.join(dir, name.slice(0, -".managed.json".length));
+		const sidecar = await readSidecar(sessionFile);
+		if (!sidecar) continue;
+		results.push({
+			sessionRef: sidecar.sessionRef,
+			parentSessionRef: sidecar.parentSessionRef,
+			attemptId: sidecar.attemptId,
+			kind: sidecar.kind,
+			activityLabel: sidecar.activityLabel,
+			sessionFile: sidecar.sessionFile,
+			createdAt: sidecar.createdAt,
+			lastActivity: sidecar.lastActivity,
+			state: sidecar.state,
+			ownerRef: sidecar.ownerRef,
+		});
+	}
+	return results;
+}
+
+/**
  * Single injected seam between the generic activation transaction
  * (`ManagedSessionHost`) and the concrete effects of each of the five
  * activation stages. `ManagedSessionHost` runs the five stages in order,
@@ -162,16 +328,23 @@ export interface ManagedSessionHostOptions {
 	createLifecycle?: () => ManagedSessionLifecycle;
 	/** Runs the five-stage activation transaction for `deliverManagedSessionBinding`. Without one, delivery always rejects as not implemented. */
 	activationAdapter?: ManagedSessionActivationAdapter;
+	/** Restores authority for persisted `active` sessions on {@link ManagedSessionHost.restoreFromDisk}. Without one, every persisted-active session parks with {@link MANAGED_SESSION_RESTORE_FAILED_NOTICE}. */
+	restoreAdapter?: ManagedSessionRestoreAdapter;
 }
 
 interface ManagedSessionRecord {
 	readonly sessionRef: string;
 	readonly parentSessionRef: string;
 	readonly attemptId: string;
+	readonly kind: ManagedSessionKind;
 	readonly childManager: SessionManager;
+	/** Extension-supplied non-secret label; stable roster display name for the lifetime of the session. */
+	readonly activityLabel: string;
+	readonly createdAt: number;
+	lastActivity: number;
 	lifecycle: ManagedSessionLifecycle;
 	dormant: boolean;
-	/** Non-secret owner reference recorded by the Hub-registration stage once active; used by future resume/restart reconstruction. Never the raw binding bytes. */
+	/** Non-secret owner reference recorded by the Hub-registration stage once active; used by resume/restart reconstruction. Never the raw binding bytes. */
 	ownerRef?: string;
 	/** Set while an activation transaction is in flight; concurrent/repeat callers await this instead of re-running the transaction. */
 	activating?: Promise<void>;
@@ -179,6 +352,16 @@ interface ManagedSessionRecord {
 	terminating?: Promise<void>;
 	/** Set by `terminateManagedSession()` when it observes an in-flight `activating` transaction; `#activate` checks this at every stage boundary and aborts (rolling back everything already committed) instead of publishing `active` or scheduling the first turn. */
 	terminationRequested?: boolean;
+	/**
+	 * Hub-local visibility toggle set by `parkManagedSession`/cleared by
+	 * `resumeManagedSession`, or set by `restoreFromDisk` when authority
+	 * restoration failed. Never sent to the extension and never changes the
+	 * underlying lifecycle/loop — purely OMP-side roster bookkeeping, not a
+	 * Yarraway lifecycle transition.
+	 */
+	parkedByHub?: boolean;
+	/** Deterministic, non-secret notice surfaced on the Hub row; set exactly when a restart could not restore authority. */
+	notice?: string;
 }
 
 /**
@@ -192,9 +375,11 @@ export class ManagedSessionHost {
 	readonly #storage: SessionStorage;
 	readonly #createLifecycle: () => ManagedSessionLifecycle;
 	readonly #activationAdapter: ManagedSessionActivationAdapter | undefined;
+	readonly #restoreAdapter: ManagedSessionRestoreAdapter | undefined;
 	readonly #sessions = new Map<string, ManagedSessionRecord>();
 	/** attemptId -> sessionRef, enforcing one managed session per attempt. */
 	readonly #attempts = new Map<string, string>();
+	readonly #listeners = new Set<() => void>();
 
 	constructor(options: ManagedSessionHostOptions) {
 		this.#cwd = options.cwd;
@@ -202,6 +387,172 @@ export class ManagedSessionHost {
 		this.#storage = options.storage ?? new FileSessionStorage();
 		this.#createLifecycle = options.createLifecycle ?? (() => new DormantManagedSessionLifecycle());
 		this.#activationAdapter = options.activationAdapter;
+		this.#restoreAdapter = options.restoreAdapter;
+	}
+
+	/** Subscribes to roster-affecting changes (create/activate/park/resume/terminate/restore); returns an unsubscribe function. */
+	onChange(listener: () => void): () => void {
+		this.#listeners.add(listener);
+		return () => this.#listeners.delete(listener);
+	}
+
+	#emitChange(): void {
+		for (const listener of this.#listeners) listener();
+	}
+
+	/** Returns the child session's on-disk file, throwing if it is unexpectedly absent — the sidecar contract requires the child to be persisted before record publication. */
+	#requireSessionFile(record: ManagedSessionRecord): string {
+		const sessionFile = record.childManager.getSessionFile();
+		if (sessionFile === undefined) {
+			throw new Error(`managed session ${record.sessionRef} has no session file on disk before publication`);
+		}
+		return sessionFile;
+	}
+
+	#sidecarOf(record: ManagedSessionRecord, state: ManagedSessionSidecar["state"]): ManagedSessionSidecar {
+		return {
+			sessionRef: record.sessionRef,
+			parentSessionRef: record.parentSessionRef,
+			attemptId: record.attemptId,
+			kind: record.kind,
+			activityLabel: record.activityLabel,
+			sessionFile: this.#requireSessionFile(record),
+			createdAt: record.createdAt,
+			lastActivity: record.lastActivity,
+			state,
+			ownerRef: record.ownerRef,
+		};
+	}
+
+	/** Non-secret, non-live snapshot of every currently registered managed session (optionally filtered to one parent). Sourced only from `owner/session/parent/label/state` metadata — never binding bytes. */
+	listSessions(parentSessionRef?: string): ManagedSessionSnapshot[] {
+		const snapshots: ManagedSessionSnapshot[] = [];
+		for (const record of this.#sessions.values()) {
+			if (parentSessionRef !== undefined && record.parentSessionRef !== parentSessionRef) continue;
+			snapshots.push({
+				sessionRef: record.sessionRef,
+				parentSessionRef: record.parentSessionRef,
+				attemptId: record.attemptId,
+				kind: record.kind,
+				activityLabel: record.activityLabel,
+				sessionFile: record.childManager.getSessionFile() ?? null,
+				createdAt: record.createdAt,
+				lastActivity: record.lastActivity,
+				state: record.parkedByHub ? "parked" : record.dormant ? "dormant" : "active",
+				ownerRef: record.ownerRef,
+				notice: record.notice,
+			});
+		}
+		return snapshots;
+	}
+
+	/**
+	 * Terminated managed sessions discoverable only through their on-disk
+	 * sidecar — settled termination evicts them from {@link listSessions}'s
+	 * live map, but the sidecar (and the child session transcript it points
+	 * at) is never deleted, so history remains discoverable here exactly
+	 * like `registerPersistedSubagents` does for ordinary subagents.
+	 * Excludes any `sessionRef` currently live (defensive; termination and
+	 * the sidecar write settle together, so this should not normally
+	 * overlap in practice).
+	 */
+	async listPersistedHistory(): Promise<ManagedSessionSnapshot[]> {
+		const persisted = await scanPersistedManagedSessions(this.#cwd, this.#sessionDir, this.#storage);
+		return persisted.filter(snapshot => snapshot.state === "terminated" && !this.#sessions.has(snapshot.sessionRef));
+	}
+
+	/**
+	 * Hub-side visibility toggle: hides a managed row from live-interactive
+	 * roster actions without touching its lifecycle, loop, or the extension
+	 * that owns it. Not a Yarraway lifecycle transition — purely local
+	 * bookkeeping the Hub uses to gate its own controls.
+	 */
+	parkManagedSession(sessionRef: string): void {
+		const record = this.#sessions.get(sessionRef);
+		if (!record || record.parkedByHub) return;
+		record.parkedByHub = true;
+		this.#emitChange();
+	}
+
+	/** Inverse of {@link parkManagedSession}. */
+	resumeManagedSession(sessionRef: string): void {
+		const record = this.#sessions.get(sessionRef);
+		if (!record || !record.parkedByHub) return;
+		record.parkedByHub = false;
+		record.notice = undefined;
+		this.#emitChange();
+	}
+
+	/**
+	 * Routes a Hub steer action to the session's live lifecycle. Rejects
+	 * exactly as `lifecycle.prompt()` rejects — including for a dormant or
+	 * restore-parked session, which have no live loop to steer — rather than
+	 * silently succeeding.
+	 */
+	async steerManagedSession(sessionRef: string, attemptId: string): Promise<void> {
+		const record = this.#sessions.get(sessionRef);
+		if (!record || record.attemptId !== attemptId) {
+			throw new Error(`no managed session ${sessionRef} owned by attempt ${attemptId}`);
+		}
+		await record.lifecycle.prompt();
+	}
+
+	/**
+	 * Rebuilds the live registry from disk after a process restart, using
+	 * only the persisted `{owner, session, parent, label, state}` sidecar
+	 * metadata (never binding bytes, which are never written to disk).
+	 * Persisted `dormant` sessions come back dormant, unchanged. Persisted
+	 * `active` sessions require the trusted `restoreAdapter` to restore
+	 * authority; a missing adapter, a thrown error, or an `undefined`
+	 * return all park the row (non-runnable) with
+	 * {@link MANAGED_SESSION_RESTORE_FAILED_NOTICE} instead of silently
+	 * resuming it or dropping it from the roster. Terminated sessions are
+	 * never reloaded live — they remain discoverable only through
+	 * {@link scanPersistedManagedSessions}.
+	 */
+	async restoreFromDisk(): Promise<void> {
+		const sidecars = await scanPersistedManagedSessions(this.#cwd, this.#sessionDir, this.#storage);
+		for (const snapshot of sidecars) {
+			if (snapshot.state === "terminated" || this.#sessions.has(snapshot.sessionRef)) continue;
+			if (snapshot.sessionFile === null) continue;
+			const childManager = await SessionManager.open(snapshot.sessionFile, this.#sessionDir, this.#storage);
+			const record: ManagedSessionRecord = {
+				sessionRef: snapshot.sessionRef,
+				parentSessionRef: snapshot.parentSessionRef,
+				attemptId: snapshot.attemptId,
+				kind: snapshot.kind,
+				childManager,
+				activityLabel: snapshot.activityLabel,
+				createdAt: snapshot.createdAt,
+				lastActivity: snapshot.lastActivity,
+				lifecycle: this.#createLifecycle(),
+				dormant: true,
+				ownerRef: snapshot.ownerRef,
+			};
+			if (snapshot.state === "active") {
+				const restored = snapshot.ownerRef
+					? await this.#restoreAdapter
+							?.restoreAuthority({
+								sessionRef: snapshot.sessionRef,
+								parentSessionRef: snapshot.parentSessionRef,
+								attemptId: snapshot.attemptId,
+								ownerRef: snapshot.ownerRef,
+								childManager,
+							})
+							.catch(() => undefined)
+					: undefined;
+				if (restored) {
+					record.lifecycle = restored;
+					record.dormant = false;
+				} else {
+					record.parkedByHub = true;
+					record.notice = MANAGED_SESSION_RESTORE_FAILED_NOTICE;
+				}
+			}
+			this.#sessions.set(snapshot.sessionRef, record);
+			this.#attempts.set(snapshot.attemptId, snapshot.sessionRef);
+		}
+		this.#emitChange();
 	}
 
 	/** Create a dormant managed session owning a fresh, empty, persisted child session. */
@@ -233,14 +584,22 @@ export class ManagedSessionHost {
 			throw error;
 		}
 
-		this.#sessions.set(sessionRef, {
+		const now = Date.now();
+		const record: ManagedSessionRecord = {
 			sessionRef,
 			parentSessionRef: options.parentSessionRef,
 			attemptId: options.attemptId,
+			kind: options.kind,
 			childManager,
+			activityLabel: options.activityLabel ?? options.attemptId,
+			createdAt: now,
+			lastActivity: now,
 			lifecycle: this.#createLifecycle(),
 			dormant: options.dormant,
-		});
+		};
+		this.#sessions.set(sessionRef, record);
+		await writeSidecar(this.#sidecarOf(record, "dormant"));
+		this.#emitChange();
 		return { sessionRef };
 	}
 
@@ -329,6 +688,8 @@ export class ManagedSessionHost {
 			record.lifecycle = loop.value;
 			record.ownerRef = hub.value.ownerRef;
 			record.dormant = false;
+			await writeSidecar(this.#sidecarOf(record, "active"));
+			this.#emitChange();
 		} catch (error) {
 			// Unwind whichever effects committed, most-recently-committed first.
 			// `record` itself was never mutated above, so once every rollback has
@@ -372,9 +733,11 @@ export class ManagedSessionHost {
 			await record.activating.catch(() => {});
 		}
 		if (!record.terminating) {
-			record.terminating = record.lifecycle.terminate().finally(() => {
+			record.terminating = record.lifecycle.terminate().finally(async () => {
+				await writeSidecar(this.#sidecarOf(record, "terminated")).catch(() => {});
 				this.#sessions.delete(sessionRef);
 				this.#attempts.delete(record.attemptId);
+				this.#emitChange();
 			});
 		}
 		await record.terminating;

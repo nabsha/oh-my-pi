@@ -1,5 +1,6 @@
 import type { AgentMetricsSummary, AgentRef, AgentStatus } from "../../registry/agent-registry";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+import type { ManagedSessionRosterState, ManagedSessionSnapshot } from "../../session/managed-session-host";
 import type { ObservableSession } from "../session-observer-registry";
 
 export type AgentMetrics = AgentMetricsSummary;
@@ -18,6 +19,31 @@ interface AgentTreeProjection {
 }
 
 export const STATUS_ORDER: Record<AgentStatus, number> = { running: 0, idle: 1, parked: 2, aborted: 3 };
+
+/**
+ * Maps a managed session's coarse roster state onto the same `AgentStatus`
+ * union live/persisted rows use, so it sorts and renders through the
+ * existing roster pipeline unmodified. `dormant`/`active` both read as
+ * `idle` (no observer-measured runtime exists for a session the Hub does
+ * not itself drive); `parked` covers both a Hub-toggled park and a
+ * fail-closed restart park; `terminated` is the terminal `aborted` state.
+ */
+export function managedSessionStatus(state: ManagedSessionRosterState): AgentStatus {
+	switch (state) {
+		case "dormant":
+		case "active":
+			return "idle";
+		case "parked":
+			return "parked";
+		case "terminated":
+			return "aborted";
+	}
+}
+
+/** The stable, extension-supplied, non-secret label shown as a managed row's roster name — never derived from transcript content. */
+export function managedSessionDisplayName(snapshot: ManagedSessionSnapshot): string {
+	return snapshot.activityLabel;
+}
 
 function finiteMetric(value: number | undefined): number {
 	return typeof value === "number" && Number.isFinite(value) ? value : 0;

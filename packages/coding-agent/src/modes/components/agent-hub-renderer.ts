@@ -30,6 +30,22 @@ export function sanitizeDisplayText(text: string): string {
 	return replaceTabs(sanitizeText(text)).replace(/[\r\n]+/g, " ");
 }
 
+/**
+ * Formats a managed session's transcript/tool-activity summary line for the
+ * detail pane: the extension-supplied activity label, its coarse state, and
+ * (when parked by a failed restart) the actionable notice explaining why —
+ * never Yarraway-specific transition vocabulary, only the generic
+ * dormant/active/parked/terminated states the host publishes.
+ */
+export function formatManagedActivityLine(
+	activityLabel: string,
+	state: "dormant" | "active" | "parked" | "terminated",
+	notice: string | undefined,
+): string {
+	const base = `${activityLabel} · ${state}`;
+	return notice ? `${base} · ${notice}` : base;
+}
+
 /** Sanitize a line for TUI display and truncate it to the viewport width. */
 export function sanitizeLine(text: string, maxWidth?: number): string {
 	return truncateToWidth(sanitizeDisplayText(text), maxWidth ?? contentWidth());

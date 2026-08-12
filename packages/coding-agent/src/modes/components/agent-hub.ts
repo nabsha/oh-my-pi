@@ -34,6 +34,7 @@ import { IrcBus } from "../../irc/bus";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentStatus, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import { registerPersistedSubagents } from "../../registry/persisted-agents";
+import type { ManagedSessionHost, ManagedSessionSnapshot } from "../../session/managed-session-host";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { shortenPath, truncateToWidth } from "../../tools/render-utils";
 import { formatLocalDateTimeWithOffset } from "../../utils/local-date";
@@ -44,6 +45,8 @@ import {
 	type AgentMetrics,
 	type AggregateMetrics,
 	aggregateMetrics,
+	managedSessionDisplayName,
+	managedSessionStatus,
 	progressMetrics,
 	projectAgentTree,
 	STATUS_ORDER,
@@ -53,6 +56,7 @@ import {
 	contextGauge,
 	formatChildIds,
 	formatCost,
+	formatManagedActivityLine,
 	formatMetricDuration,
 	formatMetrics,
 	formatRoleBadge,
@@ -139,6 +143,8 @@ export interface AgentHubDeps {
 	focusAgent?: (id: string) => Promise<void>;
 	/** Current main session file; used to seed parked historical subagents after restart. */
 	sessionFile?: string | null;
+	/** Injectable managed-session host; when present, its sessions are projected into the same roster as live/persisted agents. */
+	managedSessions?: ManagedSessionHost;
 
 	/** Collab guest: route actions/transcripts to the host instead of local sessions. */
 	remote?: AgentHubRemote;
@@ -160,8 +166,16 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 	#disposed = false;
 	/** Resolves after persisted historical subagents have been registered and rows refreshed. */
 	readonly persistedSubagentsReady: Promise<void>;
+	/** Resolves after terminated managed-session history has been scanned from disk and registered as read-only rows. */
+	readonly managedHistoryReady: Promise<void>;
 	/** Prevent the async persisted-session scan from flashing a false empty state. */
 	#loadingPersistedSubagents = false;
+	/** Injected managed-session host; undefined when the mode has no extension-owned sessions. */
+	#managedSessions: ManagedSessionHost | undefined;
+	/** sessionRef -> snapshot for every managed row currently projected into `#registry`. */
+	#managedSnapshots = new Map<string, ManagedSessionSnapshot>();
+	/** sessionRef -> snapshot for every terminated managed session (in-process transition or disk-discovered on restart). Never re-enters `#managedSnapshots`; `#isManaged` still recognizes these so controls degrade to informative notices instead of acting on a dead loop. */
+	#managedHistorySnapshots = new Map<string, ManagedSessionSnapshot>();
 
 	// Table state
 	#rows: AgentRef[] = [];
@@ -249,9 +263,19 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 		this.#proseOnlyThinking = deps.proseOnlyThinking;
 		this.#expandKeys = deps.expandKeys ?? ["ctrl+o"];
 		this.#focusAgent = deps.focusAgent;
+		this.#managedSessions = deps.managedSessions;
 
 		this.#unsubscribers.push(this.#registry.onChange(() => this.#scheduleDataChange()));
 		this.#unsubscribers.push(this.#observers.onChange(() => this.#scheduleDataChange()));
+		if (this.#managedSessions) {
+			this.#unsubscribers.push(this.#managedSessions.onChange(() => this.#refreshManagedSessions()));
+			this.#refreshManagedSessions();
+		}
+		this.managedHistoryReady = this.#managedSessions
+			? this.#loadManagedHistory().catch((error: unknown) => {
+					logger.warn("Failed to load managed-session history", { error });
+				})
+			: Promise.resolve();
 		this.#ageTimer = setInterval(() => {
 			if (this.#hasFallbackLiveSessions) {
 				this.#refreshAggregate(true);
@@ -367,6 +391,13 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 			remote: this.#remote,
 			observers: this.#observers,
 			lifecycle: this.#remote ? undefined : this.#lifecycle,
+			// Task 3: managed rows have session:null/status idle, so the generic
+			// lifecycle.ensureLive(id) path above can never find a live session and
+			// silently drops submitted text. Route those rows' submissions through
+			// the Hub's own steer control instead — same private helper `#steerManaged`
+			// used by `steerManagedSession()` below, but rejecting instead of swallowing
+			// so the error surfaces as the viewer's own inline notice.
+			steerManaged: this.#isManaged(id) ? () => this.#steerManaged(id) : undefined,
 			ui: this.#ui,
 			getTool: this.#getTool,
 			isBuiltInTool: this.#isBuiltInTool,
@@ -1043,6 +1074,10 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 			this.#killSelected();
 			return;
 		}
+		if (keyData === "p") {
+			this.#parkOrResumeSelected();
+			return;
+		}
 	}
 
 	/**
@@ -1056,7 +1091,7 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 		const focusAgent = this.#focusAgent;
 		// Advisor refs are read-only transcripts with no live/ revivable session;
 		// open the in-hub chat view (file-backed) instead of trying to focus one.
-		if (ref.kind === "advisor" || this.#remote || !focusAgent) {
+		if (ref.kind === "advisor" || this.#remote || !focusAgent || this.#isManaged(ref.id)) {
 			this.openChat(ref.id);
 			return;
 		}
@@ -1077,6 +1112,16 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 		if (ref.kind === "advisor") {
 			this.#notice = `"${ref.id}" is a read-only advisor transcript — nothing to revive.`;
 			this.#requestRender();
+			return;
+		}
+		if (this.#isManaged(ref.id)) {
+			const snapshot = this.#managedSnapshotFor(ref.id);
+			if (snapshot?.state === "terminated") {
+				this.#notice = `Managed session "${ref.id}" has already terminated — nothing to revive.`;
+				this.#requestRender();
+				return;
+			}
+			this.#managedSessions?.resumeManagedSession(ref.id);
 			return;
 		}
 		if (ref.status !== "parked") {
@@ -1100,12 +1145,160 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 		this.#requestRender();
 	}
 
+	/**
+	 * `p` on a managed row toggles the Hub-local park/resume bookkeeping —
+	 * never a Yarraway lifecycle transition, purely which roster controls are
+	 * live-interactive. No-op for non-managed rows.
+	 */
+	#parkOrResumeSelected(): void {
+		const ref = this.#rows[this.#selectedRow];
+		if (!ref || !this.#isManaged(ref.id) || !this.#managedSessions) return;
+		const snapshot = this.#managedSnapshotFor(ref.id);
+		if (snapshot?.state === "terminated") {
+			this.#notice = `Managed session "${ref.id}" has already terminated — nothing to park or resume.`;
+			this.#requestRender();
+			return;
+		}
+		if (snapshot?.state === "parked") this.#managedSessions.resumeManagedSession(ref.id);
+		else this.#managedSessions.parkManagedSession(ref.id);
+	}
+
+	/** Steer control: routes to the managed session's live lifecycle; rejects surface as the same inline notice other controls use. */
+	async steerManagedSession(id: string): Promise<void> {
+		try {
+			await this.#steerManaged(id);
+		} catch (error) {
+			this.#notice = error instanceof Error ? error.message : String(error);
+			this.#requestRender();
+		}
+	}
+
+	/**
+	 * Throwing core of {@link steerManagedSession}, reused directly by the
+	 * managed-row transcript viewer's `steerManaged` submit callback (see
+	 * `openChat`) so a steer failure surfaces as that viewer's own inline
+	 * notice instead of the Hub roster's — the public wrapper above catches
+	 * for callers (e.g. the roster's Enter-key control) that render
+	 * underneath, not inside, the viewer overlay.
+	 */
+	async #steerManaged(id: string): Promise<void> {
+		const snapshot = this.#managedSnapshotFor(id);
+		if (!snapshot || !this.#managedSessions) return;
+		if (snapshot.state === "terminated") {
+			throw new Error(`Managed session "${id}" has already terminated — nothing to steer.`);
+		}
+		await this.#managedSessions.steerManagedSession(id, snapshot.attemptId);
+	}
+
+	#isManaged(id: string): boolean {
+		return this.#managedSnapshots.has(id) || this.#managedHistorySnapshots.has(id);
+	}
+
+	#managedSnapshotFor(id: string): ManagedSessionSnapshot | undefined {
+		return this.#managedSnapshots.get(id) ?? this.#managedHistorySnapshots.get(id);
+	}
+
+	/** One-time construction-time discovery of terminated managed sessions from disk, so history survives an OMP restart even though `listSessions()` only tracks the live map. */
+	async #loadManagedHistory(): Promise<void> {
+		const host = this.#managedSessions;
+		if (!host) return;
+		const history = await host.listPersistedHistory();
+		if (this.#disposed) return;
+		for (const snapshot of history) {
+			if (this.#managedSnapshots.has(snapshot.sessionRef) || this.#managedHistorySnapshots.has(snapshot.sessionRef))
+				continue;
+			this.#managedHistorySnapshots.set(snapshot.sessionRef, snapshot);
+			this.#registry.register({
+				id: snapshot.sessionRef,
+				displayName: managedSessionDisplayName(snapshot),
+				kind: "sub",
+				parentId: snapshot.parentSessionRef,
+				session: null,
+				sessionFile: snapshot.sessionFile,
+				status: managedSessionStatus(snapshot.state),
+				createdAt: snapshot.createdAt,
+				lastActivity: snapshot.lastActivity,
+				activity: formatManagedActivityLine(snapshot.activityLabel, snapshot.state, snapshot.notice),
+			});
+		}
+		if (!this.#disposed) {
+			this.#refreshRows();
+			this.#requestRender();
+		}
+	}
+
+	/** Projects `ManagedSessionHost.listSessions()` into the same roster `#registry` live/persisted rows already use. Rows that drop out of the live set (settled termination is the only removal path) transition into `#managedHistorySnapshots` instead of being unregistered, so history stays discoverable in the same running Hub instance without a disk re-scan. */
+	#refreshManagedSessions(): void {
+		if (!this.#managedSessions) return;
+		const seen = new Set<string>();
+		for (const snapshot of this.#managedSessions.listSessions()) {
+			seen.add(snapshot.sessionRef);
+			this.#managedSnapshots.set(snapshot.sessionRef, snapshot);
+			this.#registry.register({
+				id: snapshot.sessionRef,
+				displayName: managedSessionDisplayName(snapshot),
+				kind: "sub",
+				parentId: snapshot.parentSessionRef,
+				session: null,
+				sessionFile: snapshot.sessionFile,
+				status: managedSessionStatus(snapshot.state),
+				createdAt: snapshot.createdAt,
+				lastActivity: snapshot.lastActivity,
+				activity: formatManagedActivityLine(snapshot.activityLabel, snapshot.state, snapshot.notice),
+			});
+		}
+		for (const id of this.#managedSnapshots.keys()) {
+			if (seen.has(id)) continue;
+			const prior = this.#managedSnapshots.get(id);
+			this.#managedSnapshots.delete(id);
+			if (!prior) {
+				this.#registry.unregister(id);
+				continue;
+			}
+			const historical: ManagedSessionSnapshot = { ...prior, state: "terminated", notice: undefined };
+			this.#managedHistorySnapshots.set(id, historical);
+			this.#registry.register({
+				id,
+				displayName: managedSessionDisplayName(historical),
+				kind: "sub",
+				parentId: historical.parentSessionRef,
+				session: null,
+				sessionFile: historical.sessionFile,
+				status: managedSessionStatus(historical.state),
+				createdAt: historical.createdAt,
+				lastActivity: historical.lastActivity,
+				activity: formatManagedActivityLine(historical.activityLabel, historical.state, historical.notice),
+			});
+		}
+		if (!this.#disposed) {
+			this.#refreshRows();
+			this.#requestRender();
+		}
+	}
+
 	#killSelected(): void {
 		const ref = this.#rows[this.#selectedRow];
 		if (!ref) return;
 		if (ref.kind === "advisor") {
 			this.#notice = `"${ref.id}" is a read-only advisor transcript — cannot be killed.`;
 			this.#requestRender();
+			return;
+		}
+		if (this.#isManaged(ref.id)) {
+			if (this.#managedSnapshotFor(ref.id)?.state === "terminated") {
+				this.#notice = `Managed session "${ref.id}" has already terminated.`;
+				this.#requestRender();
+				return;
+			}
+			this.#notice = undefined;
+			void this.#managedSessions
+				?.terminateManagedSession(ref.id)
+				.catch((error: unknown) => {
+					this.#notice = error instanceof Error ? error.message : String(error);
+				})
+				.finally(() => {
+					this.#requestRender();
+				});
 			return;
 		}
 		this.#notice = undefined;
