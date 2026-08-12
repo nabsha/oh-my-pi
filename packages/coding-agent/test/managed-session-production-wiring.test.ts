@@ -175,6 +175,55 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 		expect(ordinaryCtx?.injectContext).toBeUndefined();
 	});
 
+	it("marks a user-created successor session as non-primary for trusted extension commands", async () => {
+		using tempDir = TempDir.createSync("@omp-wiring-successor-");
+		const trusted = await buildSession(tempDir);
+		const { createSession } = fakeCreateSession();
+		await wireManagedSessionHost(trusted.session, true, tempDir.path(), tempDir.join("sessions"), {
+			createSession,
+			authStorage: trusted.authStorage,
+			modelRegistry: trusted.modelRegistry,
+			settings: Settings.isolated(),
+		});
+
+		expect(await trusted.session.newSession()).toBe(true);
+		await trusted.session.prompt("/probe");
+
+		const successorCtx = trusted.capturedCtx();
+		expect(successorCtx?.isPrimarySession).toBe(false);
+		expect(successorCtx?.currentSessionRef).toBe(trusted.session.sessionManager.getSessionId());
+	});
+
+	it("restores isPrimarySession once the user switches back to the original transcript", async () => {
+		using tempDir = TempDir.createSync("@omp-wiring-roundtrip-");
+		const trusted = await buildSession(tempDir);
+		const { createSession } = fakeCreateSession();
+		await wireManagedSessionHost(trusted.session, true, tempDir.path(), tempDir.join("sessions"), {
+			createSession,
+			authStorage: trusted.authStorage,
+			modelRegistry: trusted.modelRegistry,
+			settings: Settings.isolated(),
+		});
+		// Force the original transcript onto disk before leaving it — switchSession
+		// re-derives isPrimarySession from a real header load, and a header can
+		// only be reloaded if it was actually materialized.
+		await trusted.session.sessionManager.ensureOnDisk();
+		const originalSessionRef = trusted.session.sessionManager.getSessionId();
+		const originalSessionFile = trusted.session.sessionManager.getSessionFile();
+		expect(originalSessionFile).toBeDefined();
+
+		expect(await trusted.session.newSession()).toBe(true);
+		await trusted.session.prompt("/probe");
+		expect(trusted.capturedCtx()?.isPrimarySession).toBe(false);
+
+		expect(await trusted.session.switchSession(originalSessionFile as string)).toBe(true);
+		expect(trusted.session.sessionManager.getSessionId()).toBe(originalSessionRef);
+		await trusted.session.prompt("/probe");
+		const restoredCtx = trusted.capturedCtx();
+		expect(restoredCtx?.isPrimarySession).toBe(true);
+		expect(restoredCtx?.currentSessionRef).toBe(originalSessionRef);
+	});
+
 	it("creates a dormant child through the trusted facade, activates it via the real production adapter, and projects it into the same Agent Hub while the primary session stays current", async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });

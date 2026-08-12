@@ -494,7 +494,17 @@ export class ExtensionRunner {
 	 * on their command contexts.
 	 */
 	#managedSessionHost: ManagedSessionHost | undefined;
-	#isPrimaryManagedSession = false;
+	/**
+	 * Session ref captured at grant time, when this session was the
+	 * runtime's original primary session — `undefined` otherwise.
+	 * `isPrimarySession` on trusted command contexts is derived fresh on
+	 * every context creation by comparing the live
+	 * `sessionManager.getSessionId()` against this ref, so it round-trips
+	 * correctly through `/new` (mints a new id, demoting to non-primary)
+	 * and `/switch` back to the original transcript (restores the original
+	 * id, promoting back to primary) without any imperative bookkeeping.
+	 */
+	#primaryManagedSessionRef: string | undefined;
 
 	/**
 	 * Wires the primary session's `ManagedSessionHost` into this runner's
@@ -504,7 +514,7 @@ export class ExtensionRunner {
 	 */
 	grantManagedSessionAccess(host: ManagedSessionHost, options: { isPrimarySession: boolean }): void {
 		this.#managedSessionHost = host;
-		this.#isPrimaryManagedSession = options.isPrimarySession;
+		this.#primaryManagedSessionRef = options.isPrimarySession ? this.sessionManager.getSessionId() : undefined;
 	}
 
 	constructor(
@@ -1049,7 +1059,7 @@ export class ExtensionRunner {
 			terminateManagedSession: sessionRef => host.terminateManagedSession(sessionRef),
 		};
 		base.currentSessionRef = this.sessionManager.getSessionId();
-		base.isPrimarySession = this.#isPrimaryManagedSession;
+		base.isPrimarySession = this.#primaryManagedSessionRef === base.currentSessionRef;
 		base.injectContext = (sessionRef, attemptId) => host.steerManagedSession(sessionRef, attemptId);
 		return base;
 	}
