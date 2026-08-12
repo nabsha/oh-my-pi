@@ -423,10 +423,51 @@ type SetSessionNameWithTrigger = (
 const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
+/**
+ * Module-private store for a managed session's protected authority bytes
+ * (e.g. an OMP capability binding delivered at activation). Keyed by the
+ * owning `AgentSession` instance so the bytes: (a) never become an
+ * enumerable/serializable field on the instance, (b) are garbage-collected
+ * automatically once the session is, and (c) are unreachable from any
+ * accessor outside this module — there is deliberately no
+ * `getProtectedBinding()` or `toJSON` path. Callers only ever observe
+ * presence via `hasProtectedBinding()`, never the bytes themselves.
+ */
+const protectedBindings = new WeakMap<AgentSession, Uint8Array>();
+
+/**
+ * Per-session in-flight `restoreProtectedBinding` attempt. Concurrent callers
+ * on the same session join this single promise instead of racing independent
+ * `restore()` invocations and installs; deleted in a `finally` once the
+ * attempt settles, win or lose.
+ */
+const inFlightRestores = new WeakMap<AgentSession, Promise<boolean>>();
+
+/**
+ * Generation counter bumped by every state-changing operation on
+ * `protectedBindings` (successful install, successful restore, clear). A
+ * `restoreProtectedBinding` attempt captures the generation before awaiting
+ * `restore()`; if the generation has moved by the time it's ready to commit -
+ * e.g. `clearProtectedBinding()` landed while the restore was in flight - the
+ * attempt refuses to repopulate authority the caller already revoked.
+ */
+const protectedBindingGenerations = new WeakMap<AgentSession, number>();
+
+/**
+ * Deterministic, non-secret notice recorded when
+ * {@link AgentSession.restoreProtectedBinding} fails to rehydrate authority
+ * from its owner reference. Exported so callers can render/compare it
+ * without depending on internal error text.
+ */
+export const PROTECTED_BINDING_RESTORE_FAILED_NOTICE =
+	"managed session authority could not be restored from its owner reference; session remains non-runnable until re-activated";
+
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
+	/** Deterministic notice from the last failed {@link AgentSession.restoreProtectedBinding} attempt; `undefined` once a binding is installed or no restoration has failed. */
+	#protectedBindingNotice: string | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -4554,6 +4595,100 @@ export class AgentSession {
 	/** All messages including custom types like BashExecutionMessage */
 	get messages(): AgentMessage[] {
 		return this.agent.state.messages;
+	}
+
+	// ==========================================================================
+	// Managed-session protected authority
+	//
+	// Minimal WeakMap-backed primitive backing the managed-session activation
+	// transaction (`ManagedSessionHost`'s injected activation adapter) and
+	// trusted-owner resume restoration. Deliberately has no read/serialize
+	// accessor: the bytes never leave process memory and are never written to
+	// JSONL, exports, logs, thrown errors, or any public return value.
+	// ==========================================================================
+
+	/** True once protected authority (an activation binding or restored authority) is installed. Never exposes the bytes. */
+	hasProtectedBinding(): boolean {
+		return protectedBindings.has(this);
+	}
+
+	/**
+	 * Installs the protected authority binding for this session. Throws if a
+	 * binding is already installed — callers (the managed-session activation
+	 * adapter) must `clearProtectedBinding()` first, so install can never
+	 * silently clobber live authority.
+	 */
+	installProtectedBinding(binding: Uint8Array): void {
+		if (protectedBindings.has(this)) {
+			throw new Error("protected binding is already installed for this session");
+		}
+		if (binding.byteLength === 0) {
+			throw new Error("protected binding must not be empty");
+		}
+		protectedBindings.set(this, binding);
+		protectedBindingGenerations.set(this, (protectedBindingGenerations.get(this) ?? 0) + 1);
+		this.#protectedBindingNotice = undefined;
+	}
+
+	/** Clears any installed protected binding. No-op if none is installed. Used by activation rollback and session teardown. */
+	clearProtectedBinding(): void {
+		protectedBindings.delete(this);
+		protectedBindingGenerations.set(this, (protectedBindingGenerations.get(this) ?? 0) + 1);
+	}
+
+	/** Deterministic, non-secret notice from the last failed {@link restoreProtectedBinding} attempt; `undefined` once a binding is installed or no restoration has failed. */
+	get protectedBindingNotice(): string | undefined {
+		return this.#protectedBindingNotice;
+	}
+
+	/**
+	 * Trusted-owner resume hook. A trusted extension supplies `restore`,
+	 * mapping the non-secret `ownerRef` recorded at activation time (never the
+	 * raw bytes) back to the protected binding. Fail-closed: a thrown error,
+	 * an `undefined` result, or an empty buffer leaves no binding installed,
+	 * records {@link PROTECTED_BINDING_RESTORE_FAILED_NOTICE}, and returns
+	 * `false` — the session stays non-runnable. Idempotent: a session that
+	 * already has a binding installed short-circuits to `true` without
+	 * invoking `restore` again.
+	 */
+	async restoreProtectedBinding(
+		ownerRef: string,
+		restore: (ownerRef: string) => Promise<Uint8Array | undefined>,
+	): Promise<boolean> {
+		if (protectedBindings.has(this)) return true;
+		const existing = inFlightRestores.get(this);
+		if (existing) return existing;
+
+		const generation = protectedBindingGenerations.get(this) ?? 0;
+		const attempt = (async (): Promise<boolean> => {
+			let bytes: Uint8Array | undefined;
+			try {
+				bytes = await restore(ownerRef);
+			} catch {
+				bytes = undefined;
+			}
+			// A clear (or a direct install racing this restore) already moved the
+			// generation - never repopulate authority from a now-stale attempt.
+			if ((protectedBindingGenerations.get(this) ?? 0) !== generation) {
+				this.#protectedBindingNotice = PROTECTED_BINDING_RESTORE_FAILED_NOTICE;
+				return false;
+			}
+			if (!bytes || bytes.byteLength === 0) {
+				this.#protectedBindingNotice = PROTECTED_BINDING_RESTORE_FAILED_NOTICE;
+				return false;
+			}
+			protectedBindings.set(this, bytes);
+			protectedBindingGenerations.set(this, generation + 1);
+			this.#protectedBindingNotice = undefined;
+			return true;
+		})();
+
+		inFlightRestores.set(this, attempt);
+		try {
+			return await attempt;
+		} finally {
+			inFlightRestores.delete(this);
+		}
 	}
 
 	/** Latest image attachments addressable by tools as `Image #N` or `attachment://N`. */
