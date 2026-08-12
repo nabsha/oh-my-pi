@@ -62,6 +62,11 @@ import type { CustomEditor } from "../../modes/components/custom-editor";
 import type { Theme } from "../../modes/theme/theme";
 import type { AsyncJobSnapshot } from "../../session/agent-session";
 import type { CompactMode } from "../../session/compact-modes";
+import type {
+	CreateManagedSessionOptions,
+	DeliverManagedSessionBindingOptions,
+	ManagedSessionState,
+} from "../../session/managed-session-host";
 import type { CustomMessage, CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type {
@@ -503,6 +508,19 @@ export interface ExtensionContext {
 }
 
 /**
+ * Trusted facade for OMP-managed child sessions (e.g. Yarraway activity
+ * runs), backed by the runtime's `ManagedSessionHost`. All four methods
+ * mirror `ManagedSessionHost` exactly; extensions get no access to registry
+ * internals or private binding bytes.
+ */
+export interface ManagedSessionsExtensionFacade {
+	createManagedSession(options: CreateManagedSessionOptions): Promise<{ sessionRef: string }>;
+	deliverManagedSessionBinding(options: DeliverManagedSessionBindingOptions): Promise<void>;
+	managedSessionState(sessionRef: string, attemptId: string): Promise<ManagedSessionState>;
+	terminateManagedSession(sessionRef: string): Promise<void>;
+}
+
+/**
  * Extended context for command handlers.
  * Includes session control methods only safe in user-initiated commands.
  */
@@ -537,6 +555,9 @@ export interface ExtensionCommandContext extends ExtensionContext {
 
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
+
+	/** Trusted managed-session facade. Undefined until runtime wiring lands. */
+	managedSessions?: ManagedSessionsExtensionFacade;
 }
 
 // ============================================================================
