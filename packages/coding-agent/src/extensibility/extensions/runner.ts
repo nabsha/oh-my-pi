@@ -18,6 +18,7 @@ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import { type Theme, theme } from "../../modes/theme/theme";
 import type { AsyncJobSnapshot } from "../../session/agent-session";
+import type { ManagedSessionHost } from "../../session/managed-session-host";
 import type { SessionManager } from "../../session/session-manager";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import { ManagedTimers } from "./managed-timers";
@@ -483,6 +484,27 @@ export class ExtensionRunner {
 			options?.onUpdate as never,
 			options?.callerContext ?? resolved.makeContext(),
 		)) as AgentToolResult<TDetails>;
+	}
+
+	/**
+	 * Trusted managed-session host for THIS session, when one was granted by
+	 * the production composition root (`main.ts`) for a trusted-extension
+	 * session. Undefined for every ordinary extension session — those never
+	 * see `managedSessions`/`currentSessionRef`/`injectContext`/`isPrimarySession`
+	 * on their command contexts.
+	 */
+	#managedSessionHost: ManagedSessionHost | undefined;
+	#isPrimaryManagedSession = false;
+
+	/**
+	 * Wires the primary session's `ManagedSessionHost` into this runner's
+	 * trusted command contexts. Called exactly once, by the production
+	 * composition root, for a session created with a non-empty
+	 * `trustedExtensions` allowlist — never for an ordinary extension session.
+	 */
+	grantManagedSessionAccess(host: ManagedSessionHost, options: { isPrimarySession: boolean }): void {
+		this.#managedSessionHost = host;
+		this.#isPrimaryManagedSession = options.isPrimarySession;
 	}
 
 	constructor(
@@ -1007,7 +1029,7 @@ export class ExtensionRunner {
 	}
 
 	createCommandContext(): ExtensionCommandContext {
-		return {
+		const base: ExtensionCommandContext = {
 			...this.createContext(),
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),
@@ -1018,6 +1040,18 @@ export class ExtensionRunner {
 			reload: () => this.#reloadHandler(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 		};
+		const host = this.#managedSessionHost;
+		if (!host) return base;
+		base.managedSessions = {
+			createManagedSession: options => host.createManagedSession(options),
+			deliverManagedSessionBinding: options => host.deliverManagedSessionBinding(options),
+			managedSessionState: (sessionRef, attemptId) => host.managedSessionState(sessionRef, attemptId),
+			terminateManagedSession: sessionRef => host.terminateManagedSession(sessionRef),
+		};
+		base.currentSessionRef = this.sessionManager.getSessionId();
+		base.isPrimarySession = this.#isPrimaryManagedSession;
+		base.injectContext = (sessionRef, attemptId) => host.steerManagedSession(sessionRef, attemptId);
+		return base;
 	}
 
 	#isSessionBeforeEvent(event: RunnerEmitEvent): event is SessionBeforeEvent {

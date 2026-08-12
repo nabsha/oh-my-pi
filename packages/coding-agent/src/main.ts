@@ -83,6 +83,13 @@ import {
 	persistForeignSession,
 } from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
+import {
+	ManagedSessionHost,
+	type ManagedSessionActivationAdapter,
+	type ManagedSessionActivationContext,
+	type ManagedSessionActivationStageResult,
+	type ManagedSessionLifecycle,
+} from "./session/managed-session-host";
 import { resolveResumableSession, type SessionInfo } from "./session/session-listing";
 import { SessionManager } from "./session/session-manager";
 import { executeBuiltinSlashCommand } from "./slash-commands/builtin-registry";
@@ -385,6 +392,141 @@ async function loadTrustedSessionExtensions(
 }
 
 /**
+ * Production `ManagedSessionActivationAdapter`: creates a real, persisted
+ * `AgentSession` bound to the managed child's own `SessionManager` — the
+ * same `createSession` composition path used for the primary and ACP
+ * sessions — installs the extension-supplied protected binding on it via
+ * `AgentSession.installProtectedBinding`, and starts its first real turn.
+ * `prompt`/`focus`/`start`/`tool` on the returned lifecycle are not yet
+ * wired to a live steering channel — every current caller's contract
+ * types them `Promise<never>`, so only `terminate()` is required to
+ * settle; `terminate()` disposes the real session so no live loop survives
+ * its managed record's eviction.
+ */
+class ProductionManagedSessionActivationAdapter implements ManagedSessionActivationAdapter {
+	readonly #sessions = new Map<string, AgentSession>();
+
+	constructor(
+		private readonly deps: {
+			createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
+			authStorage: AuthStorage;
+			modelRegistry: ModelRegistry;
+			settings: Settings;
+			cwd: string;
+		},
+	) {}
+
+	async installProtectedBinding(ctx: ManagedSessionActivationContext): Promise<ManagedSessionActivationStageResult> {
+		const { session } = await this.deps.createSession({
+			cwd: this.deps.cwd,
+			sessionManager: ctx.childManager,
+			authStorage: this.deps.authStorage,
+			modelRegistry: this.deps.modelRegistry,
+			settings: this.deps.settings,
+			enableMCP: false,
+			hasUI: false,
+		});
+		session.installProtectedBinding(ctx.privateBinding);
+		this.#sessions.set(ctx.sessionRef, session);
+		return {
+			value: undefined,
+			rollback: async () => {
+				this.#sessions.delete(ctx.sessionRef);
+				session.clearProtectedBinding();
+				await session.dispose().catch(() => {});
+			},
+		};
+	}
+
+	async injectInitialContext(ctx: ManagedSessionActivationContext): Promise<ManagedSessionActivationStageResult> {
+		// Real delivery happens in `scheduleFirstTurn`; this stage only confirms
+		// the session installed in stage 1 is still live to receive it.
+		if (!this.#sessions.has(ctx.sessionRef)) {
+			throw new Error(`managed session ${ctx.sessionRef} has no installed session to inject context into`);
+		}
+		return { value: undefined, rollback: async () => {} };
+	}
+
+	async registerWithHub(
+		ctx: ManagedSessionActivationContext,
+	): Promise<ManagedSessionActivationStageResult<{ ownerRef: string }>> {
+		// Non-secret, deterministic: the sessionRef already binds parent +
+		// attempt; the Hub roster itself is populated reactively from
+		// `ManagedSessionHost.listSessions()`, not from this value.
+		return { value: { ownerRef: ctx.sessionRef }, rollback: async () => {} };
+	}
+
+	async createAgentLoop(
+		ctx: ManagedSessionActivationContext,
+	): Promise<ManagedSessionActivationStageResult<ManagedSessionLifecycle>> {
+		const session = this.#require(ctx.sessionRef);
+		const notImplemented = (operation: string): Promise<never> =>
+			Promise.reject(new Error(`managed session steering (${operation}) is not yet implemented`));
+		const lifecycle: ManagedSessionLifecycle = {
+			prompt: () => notImplemented("prompt"),
+			focus: () => notImplemented("focus"),
+			start: () => notImplemented("start"),
+			tool: () => notImplemented("tool"),
+			terminate: async () => {
+				this.#sessions.delete(ctx.sessionRef);
+				await session.dispose().catch(() => {});
+			},
+		};
+		return { value: lifecycle, rollback: async () => {} };
+	}
+
+	async scheduleFirstTurn(
+		ctx: ManagedSessionActivationContext,
+		_lifecycle: ManagedSessionLifecycle,
+	): Promise<ManagedSessionActivationStageResult> {
+		const session = this.#require(ctx.sessionRef);
+		// Fire-and-forget: the activation transaction commits once the turn is
+		// scheduled, not once it finishes running.
+		session.prompt(ctx.initialContext).catch(error => {
+			logger.warn("Managed session first turn failed", { sessionRef: ctx.sessionRef, error: String(error) });
+		});
+		return { value: undefined, rollback: async () => {} };
+	}
+
+	#require(sessionRef: string): AgentSession {
+		const session = this.#sessions.get(sessionRef);
+		if (!session) throw new Error(`managed session ${sessionRef} has no installed session`);
+		return session;
+	}
+}
+
+/**
+ * Instantiates and wires the production `ManagedSessionHost` for a
+ * trusted-extension session, restoring any persisted managed sessions from
+ * disk. No-op for ordinary sessions (`trusted === false`): those never call
+ * `installManagedSessionHost`/`grantManagedSessionAccess`, so
+ * `session.managedSessionHost` stays undefined and
+ * `ExtensionCommandContext.managedSessions`/`currentSessionRef`/
+ * `injectContext`/`isPrimarySession` stay structurally absent. Installed on
+ * the session (for Hub composition) independently of extension-command
+ * trust gating, which is granted separately on the extension runner.
+ */
+export async function wireManagedSessionHost(
+	session: AgentSession,
+	trusted: boolean,
+	cwd: string,
+	sessionDir: string | undefined,
+	deps: { createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>; authStorage: AuthStorage; modelRegistry: ModelRegistry; settings: Settings },
+): Promise<void> {
+	if (!trusted) return;
+	const host = new ManagedSessionHost({
+		cwd,
+		sessionDir,
+		activationAdapter: new ProductionManagedSessionActivationAdapter({ ...deps, cwd }),
+	});
+	await host.restoreFromDisk().catch(error => {
+		logger.warn("Managed session restore from disk failed", { error: String(error) });
+	});
+	session.installManagedSessionHost(host);
+	session.extensionRunner?.grantManagedSessionAccess(host, { isPrimarySession: true });
+}
+
+/**
  * Build the per-`session/new` factory used by ACP mode.
  *
  * MCP servers in ACP sessions are owned exclusively by the ACP client, which
@@ -432,6 +574,18 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			eventBus,
 			preloadedExtensions: trustedExtensions,
 		});
+		await wireManagedSessionHost(
+			nextSession,
+			Boolean(args.parsedArgs.trustedExtensions && args.parsedArgs.trustedExtensions.length > 0),
+			cwd,
+			args.sessionDir,
+			{
+				createSession: args.createSession,
+				authStorage: args.authStorage,
+				modelRegistry: args.modelRegistry,
+				settings: nextSettings,
+			},
+		);
 		if (args.parsedArgs.apiKey && !args.baseOptions.model && nextSession.model) {
 			args.authStorage.setRuntimeApiKey(nextSession.model.provider, args.parsedArgs.apiKey);
 		}
@@ -1682,6 +1836,12 @@ export async function runRootCommand(
 			...sessionOptions,
 			eventBus,
 			preloadedExtensions: extensionsResult,
+		});
+		await wireManagedSessionHost(session, (parsedArgs.trustedExtensions?.length ?? 0) > 0, cwd, parsedArgs.sessionDir, {
+			createSession,
+			authStorage,
+			modelRegistry,
+			settings: settingsInstance,
 		});
 
 		// Cold-revive support: a `parked` subagent ref restored from disk (Agent Hub

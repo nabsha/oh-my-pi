@@ -556,8 +556,17 @@ export interface ExtensionCommandContext extends ExtensionContext {
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
 
-	/** Trusted managed-session facade. Undefined until runtime wiring lands. */
+	/** Trusted managed-session facade: create/deliver/inspect/terminate OMP-managed child sessions. Present only on command contexts for a trusted extension's commands (see `main.ts`'s `loadTrustedSessionExtensions` wiring); absent for ordinary extensions. */
 	managedSessions?: ManagedSessionsExtensionFacade;
+
+	/** This context's own session ref (`SessionManager.getSessionId()`). Present only alongside `managedSessions`, e.g. to pass as `parentSessionRef` to `managedSessions.createManagedSession`. */
+	currentSessionRef?: string;
+
+	/** True when this command context belongs to the runtime's primary (top-level) session rather than a managed child. Present only alongside `managedSessions`. */
+	isPrimarySession?: boolean;
+
+	/** Steers an already-active managed child's live loop with newly queued content (wraps `ManagedSessionHost.steerManagedSession`). Present only alongside `managedSessions`. */
+	injectContext?: (sessionRef: string, attemptId: string) => Promise<void>;
 }
 
 // ============================================================================

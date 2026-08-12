@@ -281,6 +281,7 @@ import {
 	LAUNCH_COMPLETION_MESSAGE_TYPE,
 	type LaunchCompletionEntry,
 } from "./launch-completion";
+import type { ManagedSessionHost } from "./managed-session-host";
 import {
 	type BashExecutionMessage,
 	buildReplanTitleContext,
@@ -585,6 +586,15 @@ export class AgentSession {
 	#codexResetCoordinator: CodexAutoRedeemCoordinator;
 	// Extension system
 	#extensionRunner: ExtensionRunner | undefined = undefined;
+	/**
+	 * Trusted managed-session host, installed exactly once by the production
+	 * composition root (`main.ts`) for the primary session of a
+	 * trusted-extension run. Independent of extension-command trust gating
+	 * (see `ExtensionRunner#grantManagedSessionAccess`) — the Hub reads this
+	 * directly so managed rows project regardless of what extensions happen
+	 * to be loaded.
+	 */
+	#managedSessionHost: ManagedSessionHost | undefined = undefined;
 	/**
 	 * Backs `ctx.setInterval`/`setTimeout`/`clearTimer` for the runner-less
 	 * command-context fallback (SDK embeddings with no extension runner). Lazily
@@ -9340,5 +9350,25 @@ export class AgentSession {
 	 */
 	get extensionRunner(): ExtensionRunner | undefined {
 		return this.#extensionRunner;
+	}
+
+	/**
+	 * Trusted managed-session host for this session, when one was installed by
+	 * the production composition root. Read directly by Hub composition
+	 * (`SelectorController#showAgentHub`) so managed rows project regardless
+	 * of whether any extension command context happens to be trusted.
+	 */
+	get managedSessionHost(): ManagedSessionHost | undefined {
+		return this.#managedSessionHost;
+	}
+
+	/**
+	 * Installs the primary session's `ManagedSessionHost`. Called exactly
+	 * once, by the production composition root (`main.ts`), for a session
+	 * created with a non-empty `trustedExtensions` allowlist — never for an
+	 * ordinary session.
+	 */
+	installManagedSessionHost(host: ManagedSessionHost): void {
+		this.#managedSessionHost = host;
 	}
 }
