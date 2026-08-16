@@ -65,6 +65,8 @@ export interface SessionEntryBase {
 export interface SessionMessageEntry extends SessionEntryBase {
 	type: "message";
 	message: AgentMessage;
+	/** Stable host-supplied identity for an acknowledged durable delivery. */
+	deliveryId?: string;
 }
 
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {

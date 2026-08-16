@@ -39,12 +39,16 @@ export interface ManagedSessionMessageOptions {
 	attemptId: string;
 	content: string;
 	deliverAs: ManagedSessionDeliveryMode;
+	/** Stable identity used to deduplicate durable delivery retries. */
+	deliveryId?: string;
 }
 
 export interface ManagedSessionParentNotificationOptions {
 	childSessionRef: string;
 	attemptId: string;
 	content: string;
+	/** Stable identity used to deduplicate durable delivery retries. */
+	deliveryId?: string;
 }
 
 /**
@@ -57,7 +61,10 @@ export interface ManagedSessionParentNotificationOptions {
  * `terminate()` from `terminateManagedSession()`.
  */
 export interface ManagedSessionLifecycle {
-	sendMessage(content: string, options?: { deliverAs?: ManagedSessionDeliveryMode }): Promise<void>;
+	sendMessage(
+		content: string,
+		options?: { deliverAs?: ManagedSessionDeliveryMode; deliveryId?: string },
+	): Promise<void>;
 	focus(): Promise<never>;
 	start(): Promise<never>;
 	tool(): Promise<never>;
@@ -333,7 +340,7 @@ export interface ManagedSessionHostOptions {
 	createLifecycle?: () => ManagedSessionLifecycle;
 	activationAdapter?: ManagedSessionActivationAdapter;
 	restoreAdapter?: ManagedSessionRestoreAdapter;
-	deliverParentMessage?: (parentSessionRef: string, content: string) => Promise<void>;
+	deliverParentMessage?: (parentSessionRef: string, content: string, deliveryId?: string) => Promise<void>;
 	trustedExtensionPaths?: readonly string[];
 }
 
@@ -375,7 +382,9 @@ export class ManagedSessionHost {
 	readonly #createLifecycle: () => ManagedSessionLifecycle;
 	readonly #activationAdapter: ManagedSessionActivationAdapter | undefined;
 	readonly #restoreAdapter: ManagedSessionRestoreAdapter | undefined;
-	readonly #deliverParentMessage: ((parentSessionRef: string, content: string) => Promise<void>) | undefined;
+	readonly #deliverParentMessage:
+		| ((parentSessionRef: string, content: string, deliveryId?: string) => Promise<void>)
+		| undefined;
 	readonly #trustedExtensionPaths: readonly string[];
 	readonly #sessions = new Map<string, ManagedSessionRecord>();
 	/** attemptId -> sessionRef, enforcing one managed session per attempt. */
@@ -501,7 +510,10 @@ export class ManagedSessionHost {
 		if (record.parkedByHub) {
 			throw new Error(`managed session ${options.sessionRef} is parked`);
 		}
-		await record.lifecycle.sendMessage(options.content, { deliverAs: options.deliverAs });
+		await record.lifecycle.sendMessage(options.content, {
+			deliverAs: options.deliverAs,
+			deliveryId: options.deliveryId,
+		});
 	}
 
 	/**
@@ -521,7 +533,7 @@ export class ManagedSessionHost {
 				"notifyManagedSessionParent is not implemented: construct ManagedSessionHost with deliverParentMessage",
 			);
 		}
-		await this.#deliverParentMessage(record.parentSessionRef, options.content);
+		await this.#deliverParentMessage(record.parentSessionRef, options.content, options.deliveryId);
 	}
 
 	/**
@@ -764,6 +776,15 @@ export class ManagedSessionHost {
 			for (const rollback of rollbacks.reverse()) await rollback().catch(() => {});
 			throw error;
 		}
+	}
+
+	/** Resolves the host-owned child for one durable launch attempt, including after restart. */
+	async managedSessionForAttempt(
+		attemptId: string,
+	): Promise<{ sessionRef: string; state: ManagedSessionState } | undefined> {
+		const sessionRef = this.#attempts.get(attemptId);
+		if (sessionRef === undefined) return undefined;
+		return { sessionRef, state: await this.managedSessionState(sessionRef, attemptId) };
 	}
 
 	/** `dormant`/`staged`/`active` for an owned session; `absent` otherwise. */

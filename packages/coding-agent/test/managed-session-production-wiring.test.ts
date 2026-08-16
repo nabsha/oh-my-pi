@@ -111,13 +111,23 @@ function fakeCreateSession(): {
 	prompts: string[];
 	disposed: boolean[];
 	options: CreateAgentSessionOptions[];
-	childMessages: Array<{ content: string; deliverAs?: "steer" | "followUp"; durable?: boolean }>;
+	childMessages: Array<{
+		content: string;
+		deliverAs?: "steer" | "followUp";
+		durable?: boolean;
+		deliveryId?: string;
+	}>;
 	grants: Array<{ host: unknown; isPrimarySession: boolean; currentSessionRef?: string }>;
 } {
 	const prompts: string[] = [];
 	const disposed: boolean[] = [];
 	const options: CreateAgentSessionOptions[] = [];
-	const childMessages: Array<{ content: string; deliverAs?: "steer" | "followUp"; durable?: boolean }> = [];
+	const childMessages: Array<{
+		content: string;
+		deliverAs?: "steer" | "followUp";
+		durable?: boolean;
+		deliveryId?: string;
+	}> = [];
 	const grants: Array<{ host: unknown; isPrimarySession: boolean; currentSessionRef?: string }> = [];
 	const createSession = async (createOptions: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
 		options.push(createOptions);
@@ -132,12 +142,17 @@ function fakeCreateSession(): {
 			},
 			sendUserMessage: async (
 				content: string,
-				messageOptions?: { deliverAs?: "steer" | "followUp"; durable?: boolean },
+				messageOptions?: {
+					deliverAs?: "steer" | "followUp";
+					durable?: boolean;
+					deliveryId?: string;
+				},
 			) => {
 				childMessages.push({
 					content,
 					deliverAs: messageOptions?.deliverAs,
 					durable: messageOptions?.durable,
+					deliveryId: messageOptions?.deliveryId,
 				});
 			},
 			prompt: async (text: string) => {
@@ -166,6 +181,19 @@ function fakeCreateSession(): {
 }
 
 describe("production managed-session wiring (main.ts composition root)", () => {
+	it("reports managed-session contract v2 on the extension factory API", async () => {
+		let reportedVersion: number | undefined;
+		await loadExtensionFromFactory(
+			api => {
+				reportedVersion = api.managedSessionApiVersion;
+			},
+			process.cwd(),
+			new EventBus(),
+			new ExtensionRuntime(),
+		);
+		expect(reportedVersion).toBe(2);
+	});
+
 	it("grants the trusted-only facade fields to a trusted extension's command context and none to an ordinary session", async () => {
 		using trustedDir = TempDir.createSync("@omp-wiring-trusted-");
 		using ordinaryDir = TempDir.createSync("@omp-wiring-ordinary-");
@@ -323,6 +351,20 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 		expect(session.getQueuedMessages().followUp).toEqual(["durable managed delivery"]);
 	});
 
+	it("deduplicates repeated durable managed delivery IDs", async () => {
+		using tempDir = TempDir.createSync("@omp-wiring-durable-delivery-dedupe-");
+		const { session } = await buildSession(tempDir);
+		const options = { deliverAs: "followUp" as const, durable: true, deliveryId: "clarification:rec-question:answer" };
+
+		await session.sendUserMessage("one durable answer", options);
+		await session.sendUserMessage("one durable answer", options);
+
+		const sessionFile = session.sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("expected a persisted session file");
+		expect((await Bun.file(sessionFile).text()).match(/one durable answer/g)).toHaveLength(1);
+		expect(session.getQueuedMessages().followUp).toEqual(["one durable answer"]);
+	});
+
 	it("creates a dormant child through the trusted facade, activates it via the real production adapter, and projects it into the same Agent Hub while the primary session stays current", async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
@@ -349,10 +391,16 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 			content: string;
 			deliverAs?: "steer" | "followUp";
 			durable?: boolean;
+			deliveryId?: string;
 		}> = [];
 		session.sendUserMessage = async (content, options) => {
 			if (typeof content !== "string") throw new Error("expected text parent notification");
-			parentMessages.push({ content, deliverAs: options?.deliverAs, durable: options?.durable });
+			parentMessages.push({
+				content,
+				deliverAs: options?.deliverAs,
+				durable: options?.durable,
+				deliveryId: options?.deliveryId,
+			});
 		};
 
 		await session.prompt("/probe");
@@ -406,30 +454,41 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 			attemptId: "attempt-1",
 			content: "child steer",
 			deliverAs: "steer",
+			deliveryId: "delivery-steer",
 		});
 		await ctx.managedSessions.sendManagedSessionMessage({
 			sessionRef,
 			attemptId: "attempt-1",
 			content: "child follow-up",
 			deliverAs: "followUp",
+			deliveryId: "delivery-follow-up",
 		});
 		expect(nested.childMessages).toEqual([
-			{ content: "child steer", deliverAs: "steer", durable: true },
-			{ content: "child follow-up", deliverAs: "followUp", durable: true },
+			{ content: "child steer", deliverAs: "steer", durable: true, deliveryId: "delivery-steer" },
+			{
+				content: "child follow-up",
+				deliverAs: "followUp",
+				durable: true,
+				deliveryId: "delivery-follow-up",
+			},
 		]);
 		await expect(
 			ctx.managedSessions.notifyManagedSessionParent({
 				childSessionRef: sessionRef,
 				attemptId: "attempt-1",
 				content: "forbidden primary notification",
+				deliveryId: "delivery-forbidden",
 			}),
 		).rejects.toThrow("not permitted");
 		await host.notifyManagedSessionParent({
 			childSessionRef: sessionRef,
 			attemptId: "attempt-1",
 			content: "parent notification",
+			deliveryId: "delivery-parent",
 		});
-		expect(parentMessages).toEqual([{ content: "parent notification", deliverAs: "steer", durable: true }]);
+		expect(parentMessages).toEqual([
+			{ content: "parent notification", deliverAs: "steer", durable: true, deliveryId: "delivery-parent" },
+		]);
 		try {
 			expect(registry.get(sessionRef)?.kind).toBe("sub");
 			// Primary-session invariant: activating and projecting the managed

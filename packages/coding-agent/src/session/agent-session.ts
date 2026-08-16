@@ -2301,10 +2301,11 @@ export class AgentSession {
 			| BashExecutionMessage
 			| PythonExecutionMessage
 			| FileMentionMessage,
+		deliveryId?: string,
 	): string {
 		const cache = this.#persistedMessageKeys;
 		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
-		const entryId = this.sessionManager.appendMessage(message);
+		const entryId = this.sessionManager.appendMessage(message, deliveryId);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
 		}
@@ -2314,6 +2315,18 @@ export class AgentSession {
 			cache.anchor = this.#persistedMessageKeysAnchor();
 		}
 		return entryId;
+	}
+
+	#persistManagedDeliveryIfMissing(message: Message, deliveryId: string): boolean {
+		if (
+			this.sessionManager
+				.getEntries()
+				.some((entry) => entry.type === "message" && entry.deliveryId === deliveryId)
+		) {
+			return false;
+		}
+		this.#appendSessionMessage(message, deliveryId);
+		return true;
 	}
 
 	#persistSessionMessageIfMissing(message: AgentMessage): void {
@@ -5903,11 +5916,8 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		mode: "steer" | "followUp",
 		durable: boolean,
+		deliveryId?: string,
 	): Promise<void> {
-		// A queued user message (RPC/SDK/collab steer or follow-up, or a typed message
-		// while streaming) is a deliberate resume; re-enable advisor auto-resume that
-		// a user interrupt suppressed.
-		this.#advisors.autoResumeSuppressed = false;
 		const normalizedImages = await this.#normalizeImagesForModel(images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (normalizedImages?.length) {
@@ -5928,12 +5938,21 @@ export class AgentSession {
 		// Managed-session delivery cannot acknowledge an in-memory queue write as
 		// durable. Persist the exact queued object first; message_end's ordinary
 		// content/timestamp dedupe then prevents a second transcript append when
-		// the queue is consumed.
+		// the queue is consumed. A stable delivery ID also makes a replay a no-op.
 		if (durable) {
-			this.#persistSessionMessageIfMissing(userMessage);
+			if (
+				deliveryId !== undefined
+				&& !this.#persistManagedDeliveryIfMissing(userMessage, deliveryId)
+			) {
+				return;
+			}
+			if (deliveryId === undefined) this.#persistSessionMessageIfMissing(userMessage);
 			await this.sessionManager.ensureOnDisk();
 			await this.sessionManager.flush();
 		}
+		// A queued user message is a deliberate resume; re-enable advisor
+		// auto-resume only when this call actually enqueues a new delivery.
+		this.#advisors.autoResumeSuppressed = false;
 		this.#allowQueuedMessageDrainRetry();
 		if (mode === "followUp") {
 			if (imageDescriptionNotice) this.agent.followUp(imageDescriptionNotice);
@@ -6267,8 +6286,12 @@ export class AgentSession {
 	 */
 	async sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
-		options?: { deliverAs?: "steer" | "followUp"; durable?: boolean },
+		options?: { deliverAs?: "steer" | "followUp"; durable?: boolean; deliveryId?: string },
 	): Promise<void> {
+		if (options?.deliveryId !== undefined) {
+			if (options.durable !== true) throw new Error("deliveryId requires durable delivery");
+			if (options.deliveryId.trim().length === 0) throw new Error("deliveryId must not be empty");
+		}
 		// Normalize content to text string + optional images
 		let text: string;
 		let images: ImageContent[] | undefined;
@@ -6290,11 +6313,11 @@ export class AgentSession {
 		}
 
 		if (options?.deliverAs === "followUp") {
-			await this.#queueUserMessage(text, images, "followUp", options.durable === true);
+			await this.#queueUserMessage(text, images, "followUp", options.durable === true, options.deliveryId);
 			return;
 		}
 		if (options?.deliverAs === "steer") {
-			await this.#queueUserMessage(text, images, "steer", options.durable === true);
+			await this.#queueUserMessage(text, images, "steer", options.durable === true, options.deliveryId);
 			return;
 		}
 

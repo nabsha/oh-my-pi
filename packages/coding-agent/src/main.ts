@@ -464,7 +464,11 @@ class ProductionManagedSessionActivationAdapter implements ManagedSessionActivat
 		const session = this.#require(ctx.sessionRef);
 		const lifecycle: ManagedSessionLifecycle = {
 			sendMessage: async (content, options) => {
-				await session.sendUserMessage(content, { deliverAs: options?.deliverAs ?? "steer", durable: true });
+				await session.sendUserMessage(content, {
+					deliverAs: options?.deliverAs ?? "steer",
+					durable: true,
+					deliveryId: options?.deliveryId,
+				});
 			},
 			focus: () => Promise.reject(new Error("managed session focus is unavailable")),
 			start: () => Promise.reject(new Error("managed session start is unavailable")),
@@ -531,11 +535,11 @@ export async function wireManagedSessionHost(
 		cwd,
 		sessionDir,
 		trustedExtensionPaths: [...trustedExtensionPaths],
-		deliverParentMessage: async (parentSessionRef, content) => {
+		deliverParentMessage: async (parentSessionRef, content, deliveryId) => {
 			if (parentSessionRef !== session.sessionManager.getSessionId()) {
 				throw new Error(`managed session parent ${parentSessionRef} is not the active primary session`);
 			}
-			await session.sendUserMessage(content, { deliverAs: "steer", durable: true });
+			await session.sendUserMessage(content, { deliverAs: "steer", durable: true, deliveryId });
 		},
 		activationAdapter: new ProductionManagedSessionActivationAdapter(deps),
 	});

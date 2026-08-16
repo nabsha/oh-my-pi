@@ -2053,8 +2053,14 @@ export class SessionManager {
 			| BashExecutionMessage
 			| PythonExecutionMessage
 			| FileMentionMessage,
+		deliveryId?: string,
 	): string {
-		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
+		const entry: SessionMessageEntry = {
+			type: "message",
+			...this.#freshEntryFields(),
+			message,
+			...(deliveryId === undefined ? {} : { deliveryId }),
+		};
 		this.#recordEntry(entry);
 		return entry.id;
 	}

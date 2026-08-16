@@ -534,8 +534,15 @@ export interface ManagedSessionsExtensionFacade {
 		attemptId: string;
 		content: string;
 		deliverAs: "steer" | "followUp";
+		deliveryId?: string;
 	}): Promise<void>;
-	notifyManagedSessionParent(options: { childSessionRef: string; attemptId: string; content: string }): Promise<void>;
+	notifyManagedSessionParent(options: {
+		childSessionRef: string;
+		attemptId: string;
+		content: string;
+		deliveryId?: string;
+	}): Promise<void>;
+	managedSessionForAttempt(attemptId: string): Promise<{ sessionRef: string; state: ManagedSessionState } | undefined>;
 	managedSessionState(sessionRef: string, attemptId: string): Promise<ManagedSessionState>;
 	terminateManagedSession(sessionRef: string): Promise<void>;
 }
@@ -1190,6 +1197,8 @@ export type ExtensionServiceTier<Family extends ServiceTierFamily> = Family exte
  * ExtensionAPI passed to extension factory functions.
  */
 export interface ExtensionAPI {
+	/** Version of the complete managed-session context facade this host supplies. */
+	readonly managedSessionApiVersion: number;
 	// =========================================================================
 	// Module Access
 	// =========================================================================

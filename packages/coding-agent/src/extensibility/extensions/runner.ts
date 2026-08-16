@@ -540,6 +540,8 @@ export class ExtensionRunner {
 					}
 					return access.host.notifyManagedSessionParent(options);
 				},
+				managedSessionForAttempt: attemptId =>
+					isPrimarySession ? access.host.managedSessionForAttempt(attemptId) : rejectPrimaryOnly(),
 				managedSessionState: (sessionRef, attemptId) =>
 					isPrimarySession ? access.host.managedSessionState(sessionRef, attemptId) : rejectPrimaryOnly(),
 				terminateManagedSession: sessionRef =>

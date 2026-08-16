@@ -1181,6 +1181,7 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 			attemptId: snapshot.attemptId,
 			content,
 			deliverAs: "steer",
+			deliveryId: crypto.randomUUID(),
 		});
 	}
 
