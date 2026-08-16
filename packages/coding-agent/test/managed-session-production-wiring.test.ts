@@ -1,22 +1,14 @@
 /**
- * Focused production-composition coverage for the seam that was missing
- * before this change: `main.ts`'s `wireManagedSessionHost` instantiating one
- * real `ManagedSessionHost` (backed by the real `ProductionManagedSessionActivationAdapter`)
- * for the running primary session, granting the four trusted-only
- * `ExtensionCommandContext` facade fields (`managedSessions`,
- * `currentSessionRef`, `injectContext`, `isPrimarySession`) to trusted
- * command handlers only, and feeding the same host into the Agent Hub the
- * way `selector-controller.ts` does.
+ * Focused production-composition coverage for the trusted managed-session
+ * facade, live child delivery, exact extension-source propagation, and Agent
+ * Hub projection. Ordinary extension contexts remain untrusted and do not
+ * receive managed-session fields.
  *
  * Deliberately NOT re-testing `ManagedSessionHost`'s activation-transaction
- * machinery (`managed-session-delivery.test.ts`) or the Hub's managed-row
- * projection logic (`managed-session-agent-hub.test.ts`) — both already
- * cover those in isolation with fake adapters. This test only proves the
- * wiring: real `AgentSession` + real `ExtensionRunner` + real trusted
- * extension command dispatch + real `ManagedSessionHost` +
- * `ProductionManagedSessionActivationAdapter`, with a stubbed nested
- * `createSession` standing in for the one genuinely external dependency
- * (an actual LLM call) that a unit test must never make live.
+ * machinery or the Hub's managed-row projection logic — both have isolated
+ * coverage. This test proves real AgentSession + ExtensionRunner + trusted
+ * extension dispatch + ManagedSessionHost composition with a stubbed nested
+ * `createSession` standing in for the external LLM dependency.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -41,6 +33,16 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
+type ManagedSessionFacade = NonNullable<ExtensionCommandContext["managedSessions"]>;
+
+async function stageAndActivate(
+	host: Pick<ManagedSessionFacade, "stageManagedSessionBinding" | "activateManagedSession">,
+	options: Parameters<ManagedSessionFacade["stageManagedSessionBinding"]>[0],
+): Promise<void> {
+	await host.stageManagedSessionBinding(options);
+	await host.activateManagedSession(options.sessionRef, options.attemptId);
+}
+
 const activeHarnesses: Array<{ session: AgentSession; tempDir: TempDir }> = [];
 
 beforeEach(() => {
@@ -61,9 +63,7 @@ afterEach(async () => {
  * at dispatch time — the exact context object `#tryExecuteExtensionCommand`
  * builds via `session.prompt("/…")`, not a synthetic one.
  */
-async function buildSession(
-	tempDir: TempDir,
-): Promise<{
+async function buildSession(tempDir: TempDir): Promise<{
 	session: AgentSession;
 	authStorage: AuthStorage;
 	modelRegistry: ModelRegistry;
@@ -106,10 +106,21 @@ async function buildSession(
 }
 
 /** Fake nested `createSession`: stands in for a real LLM-backed `AgentSession` so the real `ProductionManagedSessionActivationAdapter` can install/clear a protected binding and issue (never awaited by the transaction) a first-turn prompt without any live model call. */
-function fakeCreateSession(): { createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>; prompts: string[]; disposed: boolean[] } {
+function fakeCreateSession(): {
+	createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
+	prompts: string[];
+	disposed: boolean[];
+	options: CreateAgentSessionOptions[];
+	childMessages: Array<{ content: string; deliverAs?: "steer" | "followUp"; durable?: boolean }>;
+	grants: Array<{ host: unknown; isPrimarySession: boolean; currentSessionRef?: string }>;
+} {
 	const prompts: string[] = [];
 	const disposed: boolean[] = [];
-	const createSession = async (_options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+	const options: CreateAgentSessionOptions[] = [];
+	const childMessages: Array<{ content: string; deliverAs?: "steer" | "followUp"; durable?: boolean }> = [];
+	const grants: Array<{ host: unknown; isPrimarySession: boolean; currentSessionRef?: string }> = [];
+	const createSession = async (createOptions: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+		options.push(createOptions);
 		let bound: Uint8Array | undefined;
 		const fakeChildSession = {
 			installProtectedBinding: (binding: Uint8Array) => {
@@ -119,6 +130,16 @@ function fakeCreateSession(): { createSession: (options: CreateAgentSessionOptio
 			clearProtectedBinding: () => {
 				bound = undefined;
 			},
+			sendUserMessage: async (
+				content: string,
+				messageOptions?: { deliverAs?: "steer" | "followUp"; durable?: boolean },
+			) => {
+				childMessages.push({
+					content,
+					deliverAs: messageOptions?.deliverAs,
+					durable: messageOptions?.durable,
+				});
+			},
 			prompt: async (text: string) => {
 				prompts.push(text);
 				return true;
@@ -126,25 +147,44 @@ function fakeCreateSession(): { createSession: (options: CreateAgentSessionOptio
 			dispose: async () => {
 				disposed.push(true);
 			},
+			extensionRunner: {
+				grantManagedSessionAccess: (
+					host: unknown,
+					grantOptions: { isPrimarySession: boolean; currentSessionRef?: string },
+				) => {
+					grants.push({
+						host,
+						isPrimarySession: grantOptions.isPrimarySession,
+						currentSessionRef: grantOptions.currentSessionRef,
+					});
+				},
+			},
 		} as unknown as AgentSession;
 		return { session: fakeChildSession } as unknown as CreateAgentSessionResult;
 	};
-	return { createSession, prompts, disposed };
+	return { createSession, prompts, disposed, options, childMessages, grants };
 }
 
 describe("production managed-session wiring (main.ts composition root)", () => {
-	it("grants the four trusted-only facade fields to a trusted extension's command context and none to an ordinary session", async () => {
+	it("grants the trusted-only facade fields to a trusted extension's command context and none to an ordinary session", async () => {
 		using trustedDir = TempDir.createSync("@omp-wiring-trusted-");
 		using ordinaryDir = TempDir.createSync("@omp-wiring-ordinary-");
 
 		const trusted = await buildSession(trustedDir);
 		const { createSession } = fakeCreateSession();
-		await wireManagedSessionHost(trusted.session, true, trustedDir.path(), trustedDir.join("sessions"), {
-			createSession,
-			authStorage: trusted.authStorage,
-			modelRegistry: trusted.modelRegistry,
-			settings: Settings.isolated(),
-		});
+		await wireManagedSessionHost(
+			trusted.session,
+			true,
+			trusted.session.extensionRunner?.getExtensionPaths() ?? [],
+			trustedDir.path(),
+			trustedDir.join("sessions"),
+			{
+				createSession,
+				authStorage: trusted.authStorage,
+				modelRegistry: trusted.modelRegistry,
+				settings: Settings.isolated(),
+			},
+		);
 		expect(trusted.session.managedSessionHost).toBeDefined();
 
 		await trusted.session.prompt("/probe");
@@ -152,19 +192,26 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 		expect(trustedCtx?.managedSessions).toBeDefined();
 		expect(trustedCtx?.currentSessionRef).toBe(trusted.session.sessionManager.getSessionId());
 		expect(trustedCtx?.isPrimarySession).toBe(true);
-		expect(typeof trustedCtx?.injectContext).toBe("function");
+		expect(typeof trustedCtx?.getProtectedBinding).toBe("function");
 
 		// Ordinary session: wireManagedSessionHost is a no-op for trusted=false,
 		// so the extension runner is never granted a host and every one of the
 		// four fields is structurally absent from the command context — not a
 		// stubbed/empty facade, genuinely `undefined`.
 		const ordinary = await buildSession(ordinaryDir);
-		await wireManagedSessionHost(ordinary.session, false, ordinaryDir.path(), ordinaryDir.join("sessions"), {
-			createSession,
-			authStorage: ordinary.authStorage,
-			modelRegistry: ordinary.modelRegistry,
-			settings: Settings.isolated(),
-		});
+		await wireManagedSessionHost(
+			ordinary.session,
+			false,
+			ordinary.session.extensionRunner?.getExtensionPaths() ?? [],
+			ordinaryDir.path(),
+			ordinaryDir.join("sessions"),
+			{
+				createSession,
+				authStorage: ordinary.authStorage,
+				modelRegistry: ordinary.modelRegistry,
+				settings: Settings.isolated(),
+			},
+		);
 		expect(ordinary.session.managedSessionHost).toBeUndefined();
 
 		await ordinary.session.prompt("/probe");
@@ -172,19 +219,52 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 		expect(ordinaryCtx?.managedSessions).toBeUndefined();
 		expect(ordinaryCtx?.currentSessionRef).toBeUndefined();
 		expect(ordinaryCtx?.isPrimarySession).toBeUndefined();
-		expect(ordinaryCtx?.injectContext).toBeUndefined();
+		expect(ordinaryCtx?.getProtectedBinding).toBeUndefined();
+	});
+
+	it("owns installed protected binding bytes instead of retaining the caller's array", async () => {
+		using tempDir = TempDir.createSync("@omp-wiring-binding-copy-");
+		const trusted = await buildSession(tempDir);
+		const { createSession } = fakeCreateSession();
+		await wireManagedSessionHost(
+			trusted.session,
+			true,
+			trusted.session.extensionRunner?.getExtensionPaths() ?? [],
+			tempDir.path(),
+			tempDir.join("sessions"),
+			{
+				createSession,
+				authStorage: trusted.authStorage,
+				modelRegistry: trusted.modelRegistry,
+				settings: Settings.isolated(),
+			},
+		);
+		const callerBinding = new Uint8Array([4, 3, 2, 1]);
+		trusted.session.installProtectedBinding(callerBinding);
+
+		callerBinding.fill(0);
+		await trusted.session.prompt("/probe");
+
+		expect(trusted.capturedCtx()?.getProtectedBinding?.()).toEqual(new Uint8Array([4, 3, 2, 1]));
 	});
 
 	it("marks a user-created successor session as non-primary for trusted extension commands", async () => {
 		using tempDir = TempDir.createSync("@omp-wiring-successor-");
 		const trusted = await buildSession(tempDir);
 		const { createSession } = fakeCreateSession();
-		await wireManagedSessionHost(trusted.session, true, tempDir.path(), tempDir.join("sessions"), {
-			createSession,
-			authStorage: trusted.authStorage,
-			modelRegistry: trusted.modelRegistry,
-			settings: Settings.isolated(),
-		});
+		await wireManagedSessionHost(
+			trusted.session,
+			true,
+			trusted.session.extensionRunner?.getExtensionPaths() ?? [],
+			tempDir.path(),
+			tempDir.join("sessions"),
+			{
+				createSession,
+				authStorage: trusted.authStorage,
+				modelRegistry: trusted.modelRegistry,
+				settings: Settings.isolated(),
+			},
+		);
 
 		expect(await trusted.session.newSession()).toBe(true);
 		await trusted.session.prompt("/probe");
@@ -198,12 +278,19 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 		using tempDir = TempDir.createSync("@omp-wiring-roundtrip-");
 		const trusted = await buildSession(tempDir);
 		const { createSession } = fakeCreateSession();
-		await wireManagedSessionHost(trusted.session, true, tempDir.path(), tempDir.join("sessions"), {
-			createSession,
-			authStorage: trusted.authStorage,
-			modelRegistry: trusted.modelRegistry,
-			settings: Settings.isolated(),
-		});
+		await wireManagedSessionHost(
+			trusted.session,
+			true,
+			trusted.session.extensionRunner?.getExtensionPaths() ?? [],
+			tempDir.path(),
+			tempDir.join("sessions"),
+			{
+				createSession,
+				authStorage: trusted.authStorage,
+				modelRegistry: trusted.modelRegistry,
+				settings: Settings.isolated(),
+			},
+		);
 		// Force the original transcript onto disk before leaving it — switchSession
 		// re-derives isPrimarySession from a real header load, and a header can
 		// only be reloaded if it was actually materialized.
@@ -224,6 +311,18 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 		expect(restoredCtx?.currentSessionRef).toBe(originalSessionRef);
 	});
 
+	it("persists a durable queued delivery before acknowledging it", async () => {
+		using tempDir = TempDir.createSync("@omp-wiring-durable-delivery-");
+		const { session } = await buildSession(tempDir);
+
+		await session.sendUserMessage("durable managed delivery", { deliverAs: "followUp", durable: true });
+
+		const sessionFile = session.sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("expected a persisted session file");
+		expect(await Bun.file(sessionFile).text()).toContain("durable managed delivery");
+		expect(session.getQueuedMessages().followUp).toEqual(["durable managed delivery"]);
+	});
+
 	it("creates a dormant child through the trusted facade, activates it via the real production adapter, and projects it into the same Agent Hub while the primary session stays current", async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
@@ -231,14 +330,30 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 
 		const { session, authStorage, modelRegistry, capturedCtx } = await buildSession(tempDir);
 		const nested = fakeCreateSession();
-		await wireManagedSessionHost(session, true, tempDir.path(), tempDir.join("sessions"), {
-			createSession: nested.createSession,
-			authStorage,
-			modelRegistry,
-			settings: Settings.isolated(),
-		});
+		await wireManagedSessionHost(
+			session,
+			true,
+			session.extensionRunner?.getExtensionPaths() ?? [],
+			tempDir.path(),
+			tempDir.join("sessions"),
+			{
+				createSession: nested.createSession,
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated(),
+			},
+		);
 		const host = session.managedSessionHost;
 		if (!host) throw new Error("expected managedSessionHost to be installed for a trusted session");
+		const parentMessages: Array<{
+			content: string;
+			deliverAs?: "steer" | "followUp";
+			durable?: boolean;
+		}> = [];
+		session.sendUserMessage = async (content, options) => {
+			if (typeof content !== "string") throw new Error("expected text parent notification");
+			parentMessages.push({ content, deliverAs: options?.deliverAs, durable: options?.durable });
+		};
 
 		await session.prompt("/probe");
 		const ctx = capturedCtx();
@@ -249,12 +364,12 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 		const { sessionRef } = await ctx.managedSessions.createManagedSession({
 			parentSessionRef: primarySessionRefBeforeActivation,
 			attemptId: "attempt-1",
+			cwd: tempDir.path(),
 			kind: "yarraway-activity",
 			dormant: true,
 		});
 		await expect(ctx.managedSessions.managedSessionState(sessionRef, "attempt-1")).resolves.toBe("dormant");
-
-		await ctx.managedSessions.deliverManagedSessionBinding({
+		await stageAndActivate(ctx.managedSessions, {
 			sessionRef,
 			attemptId: "attempt-1",
 			privateBinding: new Uint8Array([9, 9, 9]),
@@ -281,6 +396,40 @@ describe("production managed-session wiring (main.ts composition root)", () => {
 			irc: new IrcBus(),
 			managedSessions: host,
 		});
+		expect(nested.options[0]?.preloadedExtensionPaths).toEqual(session.extensionRunner?.getExtensionPaths() ?? []);
+		expect(nested.grants).toHaveLength(1);
+		expect(nested.grants[0]?.host).toBe(host);
+		expect(nested.grants[0]?.isPrimarySession).toBe(false);
+		expect(nested.grants[0]?.currentSessionRef).toBe(sessionRef);
+		await ctx.managedSessions.sendManagedSessionMessage({
+			sessionRef,
+			attemptId: "attempt-1",
+			content: "child steer",
+			deliverAs: "steer",
+		});
+		await ctx.managedSessions.sendManagedSessionMessage({
+			sessionRef,
+			attemptId: "attempt-1",
+			content: "child follow-up",
+			deliverAs: "followUp",
+		});
+		expect(nested.childMessages).toEqual([
+			{ content: "child steer", deliverAs: "steer", durable: true },
+			{ content: "child follow-up", deliverAs: "followUp", durable: true },
+		]);
+		await expect(
+			ctx.managedSessions.notifyManagedSessionParent({
+				childSessionRef: sessionRef,
+				attemptId: "attempt-1",
+				content: "forbidden primary notification",
+			}),
+		).rejects.toThrow("not permitted");
+		await host.notifyManagedSessionParent({
+			childSessionRef: sessionRef,
+			attemptId: "attempt-1",
+			content: "parent notification",
+		});
+		expect(parentMessages).toEqual([{ content: "parent notification", deliverAs: "steer", durable: true }]);
 		try {
 			expect(registry.get(sessionRef)?.kind).toBe("sub");
 			// Primary-session invariant: activating and projecting the managed

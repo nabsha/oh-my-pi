@@ -64,7 +64,7 @@ import type { AsyncJobSnapshot } from "../../session/agent-session";
 import type { CompactMode } from "../../session/compact-modes";
 import type {
 	CreateManagedSessionOptions,
-	DeliverManagedSessionBindingOptions,
+	StageManagedSessionBindingOptions,
 	ManagedSessionState,
 } from "../../session/managed-session-host";
 import type { CustomMessage, CustomMessagePayload } from "../../session/messages";
@@ -473,6 +473,20 @@ export interface ExtensionContext {
 	/** Structured memory runtime for status/search/save across the configured backend. */
 	memory?: MemoryRuntimeContext;
 	/**
+	 * Trusted facade for OMP-managed child sessions. Structurally absent for
+	 * ordinary extension contexts.
+	 */
+	managedSessions?: ManagedSessionsExtensionFacade;
+	/** This context's own session ref. Present only alongside `managedSessions`. */
+	currentSessionRef?: string;
+	/** Whether this context belongs to the runtime's primary session. Present only alongside `managedSessions`. */
+	isPrimarySession?: boolean;
+	/**
+	 * Returns a copy of this session's protected binding, if authority is
+	 * installed. Present only alongside `managedSessions`.
+	 */
+	getProtectedBinding?: () => Uint8Array | undefined;
+	/**
 	 * Schedule a repeating callback whose throws are contained. Unlike raw
 	 * `setInterval`, a synchronous throw or rejected promise from `callback` is
 	 * logged and surfaced through the extension error channel instead of
@@ -508,14 +522,20 @@ export interface ExtensionContext {
 }
 
 /**
- * Trusted facade for OMP-managed child sessions (e.g. Yarraway activity
- * runs), backed by the runtime's `ManagedSessionHost`. All four methods
- * mirror `ManagedSessionHost` exactly; extensions get no access to registry
- * internals or private binding bytes.
+ * Trusted facade for OMP-managed child sessions. The explicit stage/activate
+ * boundary lets a host bind authority before any child work starts.
  */
 export interface ManagedSessionsExtensionFacade {
 	createManagedSession(options: CreateManagedSessionOptions): Promise<{ sessionRef: string }>;
-	deliverManagedSessionBinding(options: DeliverManagedSessionBindingOptions): Promise<void>;
+	stageManagedSessionBinding(options: StageManagedSessionBindingOptions): Promise<void>;
+	activateManagedSession(sessionRef: string, attemptId: string): Promise<void>;
+	sendManagedSessionMessage(options: {
+		sessionRef: string;
+		attemptId: string;
+		content: string;
+		deliverAs: "steer" | "followUp";
+	}): Promise<void>;
+	notifyManagedSessionParent(options: { childSessionRef: string; attemptId: string; content: string }): Promise<void>;
 	managedSessionState(sessionRef: string, attemptId: string): Promise<ManagedSessionState>;
 	terminateManagedSession(sessionRef: string): Promise<void>;
 }
@@ -555,18 +575,6 @@ export interface ExtensionCommandContext extends ExtensionContext {
 
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
-
-	/** Trusted managed-session facade: create/deliver/inspect/terminate OMP-managed child sessions. Present only on command contexts for a trusted extension's commands (see `main.ts`'s `loadTrustedSessionExtensions` wiring); absent for ordinary extensions. */
-	managedSessions?: ManagedSessionsExtensionFacade;
-
-	/** This context's own session ref (`SessionManager.getSessionId()`). Present only alongside `managedSessions`, e.g. to pass as `parentSessionRef` to `managedSessions.createManagedSession`. */
-	currentSessionRef?: string;
-
-	/** True when this command context belongs to the runtime's primary (top-level) session rather than a managed child. Present only alongside `managedSessions`. */
-	isPrimarySession?: boolean;
-
-	/** Steers an already-active managed child's live loop with newly queued content (wraps `ManagedSessionHost.steerManagedSession`). Present only alongside `managedSessions`. */
-	injectContext?: (sessionRef: string, attemptId: string) => Promise<void>;
 }
 
 // ============================================================================

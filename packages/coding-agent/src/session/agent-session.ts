@@ -1080,6 +1080,7 @@ export class AgentSession {
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
+		this.#extensionRunner?.setProtectedBindingProvider(() => protectedBindings.get(this));
 		this.#customCommands = config.customCommands ?? [];
 		const recoveryHost: TurnRecoveryHost = {
 			agent: this.agent,
@@ -4635,15 +4636,16 @@ export class AgentSession {
 		if (binding.byteLength === 0) {
 			throw new Error("protected binding must not be empty");
 		}
-		protectedBindings.set(this, binding);
+		protectedBindings.set(this, binding.slice());
 		protectedBindingGenerations.set(this, (protectedBindingGenerations.get(this) ?? 0) + 1);
 		this.#protectedBindingNotice = undefined;
+		this.#extensionRunner?.setProtectedBindingProvider(() => protectedBindings.get(this));
 	}
 
-	/** Clears any installed protected binding. No-op if none is installed. Used by activation rollback and session teardown. */
 	clearProtectedBinding(): void {
 		protectedBindings.delete(this);
 		protectedBindingGenerations.set(this, (protectedBindingGenerations.get(this) ?? 0) + 1);
+		this.#extensionRunner?.setProtectedBindingProvider(() => undefined);
 	}
 
 	/** Deterministic, non-secret notice from the last failed {@link restoreProtectedBinding} attempt; `undefined` once a binding is installed or no restoration has failed. */
@@ -4690,6 +4692,7 @@ export class AgentSession {
 			protectedBindings.set(this, bytes);
 			protectedBindingGenerations.set(this, generation + 1);
 			this.#protectedBindingNotice = undefined;
+			this.#extensionRunner?.setProtectedBindingProvider(() => protectedBindings.get(this));
 			return true;
 		})();
 
@@ -5319,9 +5322,9 @@ export class AgentSession {
 				await this.#queueCustomMessage(notice, streamingBehavior);
 			}
 			if (streamingBehavior === "followUp") {
-				await this.#queueUserMessage(expandedText, options?.images, "followUp");
+				await this.#queueUserMessage(expandedText, options?.images, "followUp", false);
 			} else {
-				await this.#queueUserMessage(expandedText, options?.images, "steer");
+				await this.#queueUserMessage(expandedText, options?.images, "steer", false);
 			}
 			return true;
 		}
@@ -5851,7 +5854,7 @@ export class AgentSession {
 		}
 
 		const expandedText = expandPromptTemplate(text, [...this.#promptTemplates]);
-		await this.#queueUserMessage(expandedText, images, "steer");
+		await this.#queueUserMessage(expandedText, images, "steer", false);
 	}
 
 	/**
@@ -5869,7 +5872,7 @@ export class AgentSession {
 		const expandedText =
 			options?.expandPromptTemplates === false ? text : expandPromptTemplate(text, [...this.#promptTemplates]);
 		if (!options?.synthetic) {
-			await this.#queueUserMessage(expandedText, images, "followUp");
+			await this.#queueUserMessage(expandedText, images, "followUp", false);
 			return;
 		}
 		// Synthetic branch: agent-initiated hidden developer message. Bypass
@@ -5899,6 +5902,7 @@ export class AgentSession {
 		text: string,
 		images: ImageContent[] | undefined,
 		mode: "steer" | "followUp",
+		durable: boolean,
 	): Promise<void> {
 		// A queued user message (RPC/SDK/collab steer or follow-up, or a typed message
 		// while streaming) is a deliberate resume; re-enable advisor auto-resume that
@@ -5914,24 +5918,29 @@ export class AgentSession {
 		const imageDescriptionNotice = normalizedImages?.length
 			? await this.#buildImageDescriptionNotice(normalizedImages)
 			: undefined;
+		const userMessage: AgentMessage = {
+			role: "user",
+			content,
+			...(mode === "steer" ? { steering: true } : {}),
+			attribution: "user",
+			timestamp: Date.now(),
+		};
+		// Managed-session delivery cannot acknowledge an in-memory queue write as
+		// durable. Persist the exact queued object first; message_end's ordinary
+		// content/timestamp dedupe then prevents a second transcript append when
+		// the queue is consumed.
+		if (durable) {
+			this.#persistSessionMessageIfMissing(userMessage);
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.flush();
+		}
 		this.#allowQueuedMessageDrainRetry();
 		if (mode === "followUp") {
 			if (imageDescriptionNotice) this.agent.followUp(imageDescriptionNotice);
-			this.agent.followUp({
-				role: "user",
-				content,
-				attribution: "user",
-				timestamp: Date.now(),
-			});
+			this.agent.followUp(userMessage);
 		} else {
 			if (imageDescriptionNotice) this.agent.steer(imageDescriptionNotice);
-			this.agent.steer({
-				role: "user",
-				content,
-				steering: true,
-				attribution: "user",
-				timestamp: Date.now(),
-			});
+			this.agent.steer(userMessage);
 		}
 		this.#scheduleIdleQueueDrain();
 	}
@@ -6252,11 +6261,13 @@ export class AgentSession {
 	 * Send a user message through the prompt flow.
 	 *
 	 * Omitted `deliverAs` starts a turn when idle and queues as a steer while streaming.
-	 * Explicit `deliverAs` queues without starting a turn in either state.
+	 * Explicit `deliverAs` queues without starting a turn in either state. `durable`
+	 * persists that queued user message before this method returns; reserved for
+	 * host-owned delivery that must survive a process failure after acknowledgement.
 	 */
 	async sendUserMessage(
 		content: string | (TextContent | ImageContent)[],
-		options?: { deliverAs?: "steer" | "followUp" },
+		options?: { deliverAs?: "steer" | "followUp"; durable?: boolean },
 	): Promise<void> {
 		// Normalize content to text string + optional images
 		let text: string;
@@ -6279,11 +6290,11 @@ export class AgentSession {
 		}
 
 		if (options?.deliverAs === "followUp") {
-			await this.#queueUserMessage(text, images, "followUp");
+			await this.#queueUserMessage(text, images, "followUp", options.durable === true);
 			return;
 		}
 		if (options?.deliverAs === "steer") {
-			await this.#queueUserMessage(text, images, "steer");
+			await this.#queueUserMessage(text, images, "steer", options.durable === true);
 			return;
 		}
 

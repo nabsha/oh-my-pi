@@ -28,6 +28,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { ManagedSessionHost } from "@oh-my-pi/pi-coding-agent/session/managed-session-host";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 
@@ -122,6 +123,74 @@ describe("ExtensionRunner", () => {
 
 		expect(runner.cwd).toBe(dirB);
 		expect(runner.createContext().cwd).toBe(dirB);
+	});
+
+	it("scopes managed identity and protected bindings to each trusted child", async () => {
+		const notifications: unknown[] = [];
+		const host = {
+			notifyManagedSessionParent: async (options: unknown) => {
+				notifications.push(options);
+			},
+		} as unknown as ManagedSessionHost;
+		const childA = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			SessionManager.inMemory(tempDir.path()),
+			modelRegistry,
+		);
+		const childB = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			SessionManager.inMemory(tempDir.path()),
+			modelRegistry,
+		);
+		const bindingA = new Uint8Array([1, 2, 3]);
+		const bindingB = new Uint8Array([4, 5, 6]);
+		childA.grantManagedSessionAccess(host, { isPrimarySession: false });
+		childB.grantManagedSessionAccess(host, { isPrimarySession: false });
+		childA.setProtectedBindingProvider(() => bindingA);
+		childB.setProtectedBindingProvider(() => bindingB);
+
+		const contextA = childA.createContext();
+		const contextB = childB.createContext();
+		const childARef = contextA.currentSessionRef;
+		const childBRef = contextB.currentSessionRef;
+		if (!childARef || !childBRef) throw new Error("expected trusted child session refs");
+		expect(contextA.currentSessionRef).toBe(childARef);
+		expect(contextB.currentSessionRef).toBe(childBRef);
+		expect(contextA.isPrimarySession).toBe(false);
+		expect(contextB.isPrimarySession).toBe(false);
+		expect(contextA.getProtectedBinding?.()).toEqual(bindingA);
+		expect(contextB.getProtectedBinding?.()).toEqual(bindingB);
+		const exposedA = contextA.getProtectedBinding?.();
+		expect(exposedA).not.toBe(bindingA);
+		exposedA?.fill(0);
+		expect(contextA.getProtectedBinding?.()).toEqual(bindingA);
+
+		await contextA.managedSessions?.notifyManagedSessionParent({
+			childSessionRef: childARef,
+			attemptId: "attempt-a",
+			content: "done",
+		});
+		expect(notifications).toEqual([{ childSessionRef: childARef, attemptId: "attempt-a", content: "done" }]);
+		await expect(
+			contextA.managedSessions?.notifyManagedSessionParent({
+				childSessionRef: childBRef,
+				attemptId: "attempt-a",
+				content: "wrong child",
+			}),
+		).rejects.toThrow(/not permitted/);
+		await expect(
+			contextA.managedSessions?.createManagedSession({
+				parentSessionRef: "parent",
+				attemptId: "attempt-nested",
+				kind: "yarraway-activity",
+				cwd: tempDir.path(),
+				dormant: true,
+			}),
+		).rejects.toThrow(/primary session/);
 	});
 
 	describe("shortcut conflicts", () => {

@@ -9,6 +9,7 @@ import { replaceTabs, TRUNCATE_LENGTHS, truncateToWidth } from "../../tools/rend
 import type { ObservableSession } from "../session-observer-registry";
 import { theme } from "../theme/theme";
 import type { AgentMetrics } from "./agent-hub-projection";
+import type { ManagedSessionRosterState } from "../../session/managed-session-host";
 
 export interface RosterRender {
 	lines: string[];
@@ -31,15 +32,12 @@ export function sanitizeDisplayText(text: string): string {
 }
 
 /**
- * Formats a managed session's transcript/tool-activity summary line for the
- * detail pane: the extension-supplied activity label, its coarse state, and
- * (when parked by a failed restart) the actionable notice explaining why —
- * never Yarraway-specific transition vocabulary, only the generic
- * dormant/active/parked/terminated states the host publishes.
+ * Formats a managed session's transcript/tool-activity summary line using
+ * the host's coarse non-secret state.
  */
 export function formatManagedActivityLine(
 	activityLabel: string,
-	state: "dormant" | "active" | "parked" | "terminated",
+	state: ManagedSessionRosterState,
 	notice: string | undefined,
 ): string {
 	const base = `${activityLabel} · ${state}`;

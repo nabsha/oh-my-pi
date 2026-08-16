@@ -23,9 +23,18 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 const PARENT_ID = MAIN_AGENT_ID;
 
+async function stageAndActivate(
+	host: Pick<ManagedSessionHost, "stageManagedSessionBinding" | "activateManagedSession">,
+	options: Parameters<ManagedSessionHost["stageManagedSessionBinding"]>[0],
+): Promise<void> {
+	await host.stageManagedSessionBinding(options);
+	await host.activateManagedSession(options.sessionRef, options.attemptId);
+}
+
 /** Activation adapter whose five stages all commit trivially, publishing the session `active` with a fixed `ownerRef`. */
 function fakeActivationAdapter(
-	prompt: () => Promise<never> = () => Promise.reject(new Error("unused")),
+	sendMessage: (content: string, options?: { deliverAs?: "steer" | "followUp" }) => Promise<void> = () =>
+		Promise.reject(new Error("unused")),
 ): ManagedSessionActivationAdapter {
 	const noRollback = async () => {};
 	return {
@@ -34,7 +43,7 @@ function fakeActivationAdapter(
 		registerWithHub: async () => ({ value: { ownerRef: "owner-1" }, rollback: noRollback }),
 		createAgentLoop: async () => ({
 			value: {
-				prompt,
+				sendMessage,
 				focus: () => Promise.reject(new Error("unused")),
 				start: () => Promise.reject(new Error("unused")),
 				tool: () => Promise.reject(new Error("unused")),
@@ -113,6 +122,7 @@ describe("managed sessions in the Agent Hub", () => {
 			parentSessionRef: PARENT_ID,
 			attemptId: "attempt-roster",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 			activityLabel: "Deploy staging",
 		});
@@ -135,10 +145,11 @@ describe("managed sessions in the Agent Hub", () => {
 			parentSessionRef: PARENT_ID,
 			attemptId: "attempt-controls",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 			activityLabel: "Run migration",
 		});
-		await host.deliverManagedSessionBinding({
+		await stageAndActivate(host, {
 			sessionRef,
 			attemptId: "attempt-controls",
 			privateBinding: new Uint8Array([1, 2, 3]),
@@ -183,10 +194,11 @@ describe("managed sessions in the Agent Hub", () => {
 			parentSessionRef: PARENT_ID,
 			attemptId: "attempt-steer-ui",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 			activityLabel: "Deploy staging",
 		});
-		await host.deliverManagedSessionBinding({
+		await stageAndActivate(host, {
 			sessionRef,
 			attemptId: "attempt-steer-ui",
 			privateBinding: new Uint8Array([1, 2, 3]),
@@ -239,9 +251,10 @@ describe("managed sessions in the Agent Hub", () => {
 			parentSessionRef: PARENT_ID,
 			attemptId: "attempt-ambient",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
-		await host.deliverManagedSessionBinding({
+		await stageAndActivate(host, {
 			sessionRef,
 			attemptId: "attempt-ambient",
 			privateBinding: new Uint8Array([1, 2, 3]),
@@ -270,6 +283,7 @@ describe("managed sessions in the Agent Hub", () => {
 			parentSessionRef: PARENT_ID,
 			attemptId: "attempt-restart",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 			activityLabel: "Restartable activity",
 		});
@@ -294,9 +308,10 @@ describe("managed sessions in the Agent Hub", () => {
 			parentSessionRef: PARENT_ID,
 			attemptId: "attempt-failclosed",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
-		await host1.deliverManagedSessionBinding({
+		await stageAndActivate(host1, {
 			sessionRef,
 			attemptId: "attempt-failclosed",
 			privateBinding: new Uint8Array([1, 2, 3]),
@@ -327,6 +342,7 @@ describe("managed sessions in the Agent Hub", () => {
 			parentSessionRef: PARENT_ID,
 			attemptId: "attempt-history",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 			activityLabel: "Retained activity",
 		});

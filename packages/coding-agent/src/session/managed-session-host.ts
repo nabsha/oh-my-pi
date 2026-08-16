@@ -1,25 +1,7 @@
 /**
- * Trusted registry for OMP-managed child sessions (e.g. Yarraway activity
- * runs). `ManagedSessionHost` owns exactly the four operations the trusted
- * extension facade needs to create, activate, inspect, and tear down a
- * managed session — nothing else is public.
- *
- * Activation (`deliverManagedSessionBinding`) runs a single, atomic
- * prepare/commit/rollback transaction through an injected
- * `ManagedSessionActivationAdapter`: protected binding install, initial
- * context injection, Hub registration, agent-loop creation, and first-turn
- * scheduling. Every stage stages one public effect and returns a matching
- * rollback; a session is published `active` only once all five stages
- * commit, and any failure unwinds every already-committed stage before the
- * session is left dormant again. Repeated delivery for an already-active
- * owner is a successful no-op; delivery for an unknown session or a
- * non-owning attempt is rejected without touching any state.
- *
- * `ManagedSessionHost` never imports or constructs `AgentSession` directly —
- * the adapter (real wiring lands with the Hub/runner integration; tests
- * inject fakes/spies here) owns that. Without a configured
- * `activationAdapter`, `deliverManagedSessionBinding` rejects as not
- * implemented, matching the dormant-only posture callers must fall back to.
+ * Trusted registry for OMP-managed child sessions. A trusted extension creates
+ * a dormant child, stages its private authority, then activates it. Binding
+ * bytes never leave memory or enter the child transcript/sidecar.
  */
 
 import * as fsp from "node:fs/promises";
@@ -30,41 +12,52 @@ import { FileSessionStorage, type SessionStorage } from "./session-storage";
 /** Managed-session kinds recognized by the host. */
 export type ManagedSessionKind = "yarraway-activity";
 
-/** Coarse lifecycle state of a managed session as seen from the outside. */
-export type ManagedSessionState = "dormant" | "active" | "absent";
+/** Coarse lifecycle state exposed only to the owning trusted extension. */
+export type ManagedSessionState = "dormant" | "staged" | "active" | "absent";
 
 export interface CreateManagedSessionOptions {
 	parentSessionRef: string;
 	attemptId: string;
 	kind: ManagedSessionKind;
+	/** Working directory for this child. */
+	cwd: string;
 	dormant: true;
-	/**
-	 * Extension-supplied non-secret label surfaced verbatim as the managed
-	 * session's Hub roster row name. Stable for the lifetime of the session —
-	 * the Hub never derives or rewrites it from transcript content. Optional
-	 * for compatibility with existing callers; defaults to `attemptId`.
-	 */
 	activityLabel?: string;
 }
 
-export interface DeliverManagedSessionBindingOptions {
+export interface StageManagedSessionBindingOptions {
 	sessionRef: string;
 	attemptId: string;
 	privateBinding: Uint8Array;
 	initialContext: string;
 }
 
+export type ManagedSessionDeliveryMode = "steer" | "followUp";
+
+export interface ManagedSessionMessageOptions {
+	sessionRef: string;
+	attemptId: string;
+	content: string;
+	deliverAs: ManagedSessionDeliveryMode;
+}
+
+export interface ManagedSessionParentNotificationOptions {
+	childSessionRef: string;
+	attemptId: string;
+	content: string;
+}
+
 /**
- * Per-session lifecycle handle. Real Hub/runner wiring routes prompt / focus
- * / agent-loop-start / tool-execution calls through this interface and
+ * Per-session lifecycle handle. Real Hub/runner wiring routes message /
+ * focus / agent-loop-start / tool-execution calls through this interface and
  * awaits `terminate()` to know the child loop has settled.
- * `ManagedSessionHost` never invokes `prompt`/`focus`/`start`/`tool` itself
- * — it only holds the handle (built by `createLifecycle` while dormant, or
- * returned by the activation adapter's `createAgentLoop` stage once active)
- * and awaits `terminate()` from `terminateManagedSession()`.
+ * `ManagedSessionHost` never invokes `focus`/`start`/`tool` itself — it only
+ * holds the handle (built by `createLifecycle` while dormant, or returned by
+ * the activation adapter's `createAgentLoop` stage once active) and awaits
+ * `terminate()` from `terminateManagedSession()`.
  */
 export interface ManagedSessionLifecycle {
-	prompt(): Promise<never>;
+	sendMessage(content: string, options?: { deliverAs?: ManagedSessionDeliveryMode }): Promise<void>;
 	focus(): Promise<never>;
 	start(): Promise<never>;
 	tool(): Promise<never>;
@@ -82,8 +75,8 @@ function dormantRejection(operation: string): Promise<never> {
  * there is no live loop to await on termination.
  */
 export class DormantManagedSessionLifecycle implements ManagedSessionLifecycle {
-	prompt(): Promise<never> {
-		return dormantRejection("prompt delivery");
+	sendMessage(_content: string, _options?: { deliverAs?: ManagedSessionDeliveryMode }): Promise<never> {
+		return dormantRejection("message delivery");
 	}
 	focus(): Promise<never> {
 		return dormantRejection("focus");
@@ -114,6 +107,8 @@ export interface ManagedSessionActivationContext {
 	readonly childManager: SessionManager;
 	readonly privateBinding: Uint8Array;
 	readonly initialContext: string;
+	readonly trustedExtensionPaths: readonly string[];
+	readonly host: ManagedSessionHost;
 }
 
 /** Result of one staged activation effect: the stage's value plus the rollback that undoes exactly that effect. */
@@ -143,6 +138,7 @@ export interface ManagedSessionRestoreContext {
 	readonly attemptId: string;
 	readonly ownerRef: string;
 	readonly childManager: SessionManager;
+	readonly trustedExtensionPaths: readonly string[];
 }
 
 /**
@@ -164,7 +160,7 @@ export const MANAGED_SESSION_RESTORE_FAILED_NOTICE =
 	"managed session authority could not be restored on restart; re-delivery from the owning extension is required";
 
 /** Roster-facing coarse state of one managed session, live or historical. */
-export type ManagedSessionRosterState = "dormant" | "active" | "parked" | "terminated";
+export type ManagedSessionRosterState = "dormant" | "staged" | "active" | "parked" | "terminated";
 
 /**
  * Non-secret snapshot of one managed session for Hub projection. Never
@@ -177,7 +173,9 @@ export interface ManagedSessionSnapshot {
 	readonly parentSessionRef: string;
 	readonly attemptId: string;
 	readonly kind: ManagedSessionKind;
+	readonly cwd: string;
 	readonly activityLabel: string;
+	readonly trustedExtensionPaths: readonly string[];
 	readonly sessionFile: string | null;
 	readonly createdAt: number;
 	readonly lastActivity: number;
@@ -188,20 +186,21 @@ export interface ManagedSessionSnapshot {
 	readonly notice?: string;
 }
 
-/** On-disk, non-secret sidecar recording exactly the metadata needed to rediscover and reconstruct a managed session. Never the raw binding bytes. */
+/** On-disk non-secret metadata used to rediscover a managed child. */
 interface ManagedSessionSidecar {
 	readonly sessionRef: string;
 	readonly parentSessionRef: string;
 	readonly attemptId: string;
 	readonly kind: ManagedSessionKind;
+	readonly cwd: string;
 	readonly activityLabel: string;
+	readonly trustedExtensionPaths: readonly string[];
 	readonly sessionFile: string;
 	readonly createdAt: number;
 	lastActivity: number;
-	state: "dormant" | "active" | "terminated";
+	state: "dormant" | "staged" | "activating" | "active" | "terminated";
 	ownerRef?: string;
 }
-
 function sidecarPath(sessionFile: string): string {
 	return `${sessionFile}.managed.json`;
 }
@@ -211,7 +210,7 @@ async function writeSidecar(sidecar: ManagedSessionSidecar): Promise<void> {
 }
 
 function isSidecarState(value: unknown): value is ManagedSessionSidecar["state"] {
-	return value === "dormant" || value === "active" || value === "terminated";
+	return value === "dormant" || value === "staged" || value === "activating" || value === "active" || value === "terminated";
 }
 
 /** Parses and validates a sidecar file; malformed/foreign JSON is treated as absent rather than trusted. */
@@ -228,14 +227,17 @@ async function readSidecar(sessionFile: string): Promise<ManagedSessionSidecar |
 	} catch {
 		return undefined;
 	}
-	if (typeof parsed !== "object" || parsed === null) return undefined;
 	const candidate = parsed as Partial<ManagedSessionSidecar>;
 	if (
 		typeof candidate.sessionRef !== "string" ||
 		typeof candidate.parentSessionRef !== "string" ||
 		typeof candidate.attemptId !== "string" ||
 		candidate.kind !== "yarraway-activity" ||
+		typeof candidate.cwd !== "string" ||
 		typeof candidate.activityLabel !== "string" ||
+		(candidate.trustedExtensionPaths !== undefined &&
+			(!Array.isArray(candidate.trustedExtensionPaths) ||
+				candidate.trustedExtensionPaths.some(path => typeof path !== "string"))) ||
 		typeof candidate.sessionFile !== "string" ||
 		typeof candidate.createdAt !== "number" ||
 		typeof candidate.lastActivity !== "number" ||
@@ -244,7 +246,10 @@ async function readSidecar(sessionFile: string): Promise<ManagedSessionSidecar |
 	) {
 		return undefined;
 	}
-	return candidate as ManagedSessionSidecar;
+	return {
+		...candidate,
+		trustedExtensionPaths: [...(candidate.trustedExtensionPaths ?? [])],
+	} as ManagedSessionSidecar;
 }
 
 /**
@@ -279,10 +284,12 @@ export async function scanPersistedManagedSessions(
 			attemptId: sidecar.attemptId,
 			kind: sidecar.kind,
 			activityLabel: sidecar.activityLabel,
+			trustedExtensionPaths: [...sidecar.trustedExtensionPaths],
+			cwd: sidecar.cwd,
 			sessionFile: sidecar.sessionFile,
 			createdAt: sidecar.createdAt,
 			lastActivity: sidecar.lastActivity,
-			state: sidecar.state,
+			state: sidecar.state === "activating" ? "staged" : sidecar.state,
 			ownerRef: sidecar.ownerRef,
 		});
 	}
@@ -319,17 +326,15 @@ export interface ManagedSessionActivationAdapter {
 }
 
 export interface ManagedSessionHostOptions {
-	/** cwd stored in each child session's header. */
+	/** Default cwd used when a child creation request does not supply one. */
 	cwd: string;
-	/** Directory each child session file is written under; defaults to the cwd-derived session dir. */
 	sessionDir?: string;
 	storage?: SessionStorage;
-	/** Produces the dormant-lifecycle handle for a newly created managed session. Defaults to {@link DormantManagedSessionLifecycle}. */
 	createLifecycle?: () => ManagedSessionLifecycle;
-	/** Runs the five-stage activation transaction for `deliverManagedSessionBinding`. Without one, delivery always rejects as not implemented. */
 	activationAdapter?: ManagedSessionActivationAdapter;
-	/** Restores authority for persisted `active` sessions on {@link ManagedSessionHost.restoreFromDisk}. Without one, every persisted-active session parks with {@link MANAGED_SESSION_RESTORE_FAILED_NOTICE}. */
 	restoreAdapter?: ManagedSessionRestoreAdapter;
+	deliverParentMessage?: (parentSessionRef: string, content: string) => Promise<void>;
+	trustedExtensionPaths?: readonly string[];
 }
 
 interface ManagedSessionRecord {
@@ -339,28 +344,22 @@ interface ManagedSessionRecord {
 	readonly kind: ManagedSessionKind;
 	readonly childManager: SessionManager;
 	/** Extension-supplied non-secret label; stable roster display name for the lifetime of the session. */
+	readonly cwd: string;
 	readonly activityLabel: string;
+	readonly trustedExtensionPaths: readonly string[];
 	readonly createdAt: number;
 	lastActivity: number;
 	lifecycle: ManagedSessionLifecycle;
 	dormant: boolean;
-	/** Non-secret owner reference recorded by the Hub-registration stage once active; used by resume/restart reconstruction. Never the raw binding bytes. */
+	staged?: StageManagedSessionBindingOptions;
+	staging?: Promise<void>;
+	stagedBindingRollback?: () => Promise<void>;
+	/** Non-secret owner reference recorded once the session has activated; never the raw binding bytes. */
 	ownerRef?: string;
-	/** Set while an activation transaction is in flight; concurrent/repeat callers await this instead of re-running the transaction. */
 	activating?: Promise<void>;
-	/** Set once termination starts; concurrent/repeat callers await this instead of re-invoking the lifecycle. */
 	terminating?: Promise<void>;
-	/** Set by `terminateManagedSession()` when it observes an in-flight `activating` transaction; `#activate` checks this at every stage boundary and aborts (rolling back everything already committed) instead of publishing `active` or scheduling the first turn. */
 	terminationRequested?: boolean;
-	/**
-	 * Hub-local visibility toggle set by `parkManagedSession`/cleared by
-	 * `resumeManagedSession`, or set by `restoreFromDisk` when authority
-	 * restoration failed. Never sent to the extension and never changes the
-	 * underlying lifecycle/loop — purely OMP-side roster bookkeeping, not a
-	 * Yarraway lifecycle transition.
-	 */
 	parkedByHub?: boolean;
-	/** Deterministic, non-secret notice surfaced on the Hub row; set exactly when a restart could not restore authority. */
 	notice?: string;
 }
 
@@ -376,6 +375,8 @@ export class ManagedSessionHost {
 	readonly #createLifecycle: () => ManagedSessionLifecycle;
 	readonly #activationAdapter: ManagedSessionActivationAdapter | undefined;
 	readonly #restoreAdapter: ManagedSessionRestoreAdapter | undefined;
+	readonly #deliverParentMessage: ((parentSessionRef: string, content: string) => Promise<void>) | undefined;
+	readonly #trustedExtensionPaths: readonly string[];
 	readonly #sessions = new Map<string, ManagedSessionRecord>();
 	/** attemptId -> sessionRef, enforcing one managed session per attempt. */
 	readonly #attempts = new Map<string, string>();
@@ -388,6 +389,8 @@ export class ManagedSessionHost {
 		this.#createLifecycle = options.createLifecycle ?? (() => new DormantManagedSessionLifecycle());
 		this.#activationAdapter = options.activationAdapter;
 		this.#restoreAdapter = options.restoreAdapter;
+		this.#deliverParentMessage = options.deliverParentMessage;
+		this.#trustedExtensionPaths = [...(options.trustedExtensionPaths ?? [])];
 	}
 
 	/** Subscribes to roster-affecting changes (create/activate/park/resume/terminate/restore); returns an unsubscribe function. */
@@ -408,14 +411,15 @@ export class ManagedSessionHost {
 		}
 		return sessionFile;
 	}
-
 	#sidecarOf(record: ManagedSessionRecord, state: ManagedSessionSidecar["state"]): ManagedSessionSidecar {
 		return {
 			sessionRef: record.sessionRef,
 			parentSessionRef: record.parentSessionRef,
 			attemptId: record.attemptId,
 			kind: record.kind,
+			cwd: record.cwd,
 			activityLabel: record.activityLabel,
+			trustedExtensionPaths: [...record.trustedExtensionPaths],
 			sessionFile: this.#requireSessionFile(record),
 			createdAt: record.createdAt,
 			lastActivity: record.lastActivity,
@@ -434,11 +438,13 @@ export class ManagedSessionHost {
 				parentSessionRef: record.parentSessionRef,
 				attemptId: record.attemptId,
 				kind: record.kind,
+				cwd: record.cwd,
+				trustedExtensionPaths: [...record.trustedExtensionPaths],
 				activityLabel: record.activityLabel,
 				sessionFile: record.childManager.getSessionFile() ?? null,
 				createdAt: record.createdAt,
 				lastActivity: record.lastActivity,
-				state: record.parkedByHub ? "parked" : record.dormant ? "dormant" : "active",
+				state: record.parkedByHub ? "parked" : record.staged ? "staged" : record.dormant ? "dormant" : "active",
 				ownerRef: record.ownerRef,
 				notice: record.notice,
 			});
@@ -484,17 +490,38 @@ export class ManagedSessionHost {
 	}
 
 	/**
-	 * Routes a Hub steer action to the session's live lifecycle. Rejects
-	 * exactly as `lifecycle.prompt()` rejects — including for a dormant or
-	 * restore-parked session, which have no live loop to steer — rather than
-	 * silently succeeding.
+	 * Routes a message to the session's lifecycle. Ownership is exact, while
+	 * dormant and restored-parked lifecycles reject delivery themselves.
 	 */
-	async steerManagedSession(sessionRef: string, attemptId: string): Promise<void> {
-		const record = this.#sessions.get(sessionRef);
-		if (!record || record.attemptId !== attemptId) {
-			throw new Error(`no managed session ${sessionRef} owned by attempt ${attemptId}`);
+	async sendManagedSessionMessage(options: ManagedSessionMessageOptions): Promise<void> {
+		const record = this.#sessions.get(options.sessionRef);
+		if (!record || record.attemptId !== options.attemptId) {
+			throw new Error(`no managed session ${options.sessionRef} owned by attempt ${options.attemptId}`);
 		}
-		await record.lifecycle.prompt();
+		if (record.parkedByHub) {
+			throw new Error(`managed session ${options.sessionRef} is parked`);
+		}
+		await record.lifecycle.sendMessage(options.content, { deliverAs: options.deliverAs });
+	}
+
+	/**
+	 * Delivers a child notification only to its recorded parent, never to a
+	 * caller-provided destination.
+	 */
+	async notifyManagedSessionParent(options: ManagedSessionParentNotificationOptions): Promise<void> {
+		const record = this.#sessions.get(options.childSessionRef);
+		if (!record || record.attemptId !== options.attemptId) {
+			throw new Error(`no managed session ${options.childSessionRef} owned by attempt ${options.attemptId}`);
+		}
+		if (record.dormant || record.parkedByHub) {
+			throw new Error(`managed session ${options.childSessionRef} is not active`);
+		}
+		if (!this.#deliverParentMessage) {
+			throw new Error(
+				"notifyManagedSessionParent is not implemented: construct ManagedSessionHost with deliverParentMessage",
+			);
+		}
+		await this.#deliverParentMessage(record.parentSessionRef, options.content);
 	}
 
 	/**
@@ -518,10 +545,12 @@ export class ManagedSessionHost {
 			const childManager = await SessionManager.open(snapshot.sessionFile, this.#sessionDir, this.#storage);
 			const record: ManagedSessionRecord = {
 				sessionRef: snapshot.sessionRef,
+				trustedExtensionPaths: [...snapshot.trustedExtensionPaths],
 				parentSessionRef: snapshot.parentSessionRef,
 				attemptId: snapshot.attemptId,
 				kind: snapshot.kind,
 				childManager,
+				cwd: snapshot.cwd,
 				activityLabel: snapshot.activityLabel,
 				createdAt: snapshot.createdAt,
 				lastActivity: snapshot.lastActivity,
@@ -535,6 +564,7 @@ export class ManagedSessionHost {
 							?.restoreAuthority({
 								sessionRef: snapshot.sessionRef,
 								parentSessionRef: snapshot.parentSessionRef,
+								trustedExtensionPaths: [...snapshot.trustedExtensionPaths],
 								attemptId: snapshot.attemptId,
 								ownerRef: snapshot.ownerRef,
 								childManager,
@@ -570,7 +600,7 @@ export class ManagedSessionHost {
 
 		let childManager: SessionManager | undefined;
 		try {
-			childManager = SessionManager.create(this.#cwd, this.#sessionDir, this.#storage);
+			childManager = SessionManager.create(options.cwd, this.#sessionDir, this.#storage);
 			// SessionManager.create() is lazy: the header isn't written until the
 			// first mutation or an explicit materialize call. Force it onto disk now
 			// so "persists an empty child session" holds the instant this resolves.
@@ -591,154 +621,174 @@ export class ManagedSessionHost {
 			attemptId: options.attemptId,
 			kind: options.kind,
 			childManager,
+			cwd: options.cwd,
 			activityLabel: options.activityLabel ?? options.attemptId,
+			trustedExtensionPaths: [...this.#trustedExtensionPaths],
 			createdAt: now,
 			lastActivity: now,
 			lifecycle: this.#createLifecycle(),
 			dormant: options.dormant,
 		};
 		this.#sessions.set(sessionRef, record);
-		await writeSidecar(this.#sidecarOf(record, "dormant"));
+		try {
+			await writeSidecar(this.#sidecarOf(record, "dormant"));
+		} catch (error) {
+			this.#sessions.delete(sessionRef);
+			this.#attempts.delete(options.attemptId);
+			const sessionFile = childManager.getSessionFile();
+			if (sessionFile) await childManager.dropSession(sessionFile).catch(() => {});
+			throw error;
+		}
 		this.#emitChange();
 		return { sessionRef };
 	}
 
-	/**
-	 * Runs the five-stage activation transaction (protected binding install,
-	 * initial context injection, Hub registration, agent-loop creation,
-	 * first-turn scheduling) through the configured `activationAdapter`.
-	 * Publishes `active` only once every stage commits; any stage failure
-	 * unwinds every already-committed stage and leaves the session dormant.
-	 *
-	 * Rejects without staging anything if: no `activationAdapter` is
-	 * configured, `sessionRef` is unknown, `attemptId` does not own it, or
-	 * the session is mid-termination. Repeated delivery for an
-	 * already-active owner is a successful no-op; concurrent/repeat delivery
-	 * while a transaction is in flight awaits and reflects that same
-	 * transaction's outcome instead of starting a second one.
-	 */
-	async deliverManagedSessionBinding(options: DeliverManagedSessionBindingOptions): Promise<void> {
+	/** Installs only private authority and persists the resulting staged boundary. */
+	async stageManagedSessionBinding(options: StageManagedSessionBindingOptions): Promise<void> {
 		const adapter = this.#activationAdapter;
-		if (!adapter) {
+		if (!adapter)
 			throw new Error(
-				"deliverManagedSessionBinding is not implemented: construct ManagedSessionHost with an activationAdapter",
+				"stageManagedSessionBinding is not implemented: construct ManagedSessionHost with an activationAdapter",
 			);
-		}
 		const record = this.#sessions.get(options.sessionRef);
 		if (!record || record.attemptId !== options.attemptId || record.terminating) {
 			throw new Error(`no dormant managed session ${options.sessionRef} owned by attempt ${options.attemptId}`);
 		}
-		if (!record.dormant) return; // Already active: repeated delivery for the owning attempt is a no-op.
+		if (!record.dormant || record.staged) return;
+		if (!record.staging) {
+			const staged: StageManagedSessionBindingOptions = {
+				...options,
+				privateBinding: options.privateBinding.slice(),
+			};
+			record.staging = (async () => {
+				const ctx: ManagedSessionActivationContext = {
+					sessionRef: record.sessionRef,
+					attemptId: record.attemptId,
+					parentSessionRef: record.parentSessionRef,
+					childManager: record.childManager,
+					privateBinding: staged.privateBinding,
+					initialContext: staged.initialContext,
+					trustedExtensionPaths: [...record.trustedExtensionPaths],
+					host: this,
+				};
+				const binding = await adapter.installProtectedBinding(ctx);
+				try {
+					if (record.terminationRequested) {
+						throw new Error(`managed session ${record.sessionRef} termination requested during binding staging`);
+					}
+					await writeSidecar(this.#sidecarOf(record, "staged"));
+					if (record.terminationRequested) {
+						throw new Error(`managed session ${record.sessionRef} termination requested during binding staging`);
+					}
+					record.staged = staged;
+					record.stagedBindingRollback = binding.rollback;
+					this.#emitChange();
+				} catch (error) {
+					record.staged = undefined;
+					record.stagedBindingRollback = undefined;
+					await binding.rollback().catch(() => {});
+					throw error;
+				}
+			})().finally(() => {
+				record.staging = undefined;
+			});
+		}
+		await record.staging;
+	}
+
+	/** Activates a previously staged child without re-installing its binding. */
+	async activateManagedSession(sessionRef: string, attemptId: string): Promise<void> {
+		const adapter = this.#activationAdapter;
+		if (!adapter) throw new Error("activateManagedSession requires an activationAdapter");
+		const record = this.#sessions.get(sessionRef);
+		if (!record || record.attemptId !== attemptId || record.terminating) {
+			throw new Error(`no managed session ${sessionRef} owned by attempt ${attemptId}`);
+		}
+		if (!record.dormant) return;
+		if (!record.staged) throw new Error(`managed session ${sessionRef} is not staged`);
 		if (!record.activating) {
-			record.activating = this.#activate(record, adapter, options).finally(() => {
+			record.activating = this.#activate(record, adapter).finally(() => {
 				record.activating = undefined;
 			});
 		}
 		await record.activating;
 	}
 
-	async #activate(
-		record: ManagedSessionRecord,
-		adapter: ManagedSessionActivationAdapter,
-		options: DeliverManagedSessionBindingOptions,
-	): Promise<void> {
+	async #activate(record: ManagedSessionRecord, adapter: ManagedSessionActivationAdapter): Promise<void> {
+		const staged = record.staged;
+		if (!staged) throw new Error(`managed session ${record.sessionRef} is not staged`);
 		const ctx: ManagedSessionActivationContext = {
 			sessionRef: record.sessionRef,
 			attemptId: record.attemptId,
+			trustedExtensionPaths: [...record.trustedExtensionPaths],
+			host: this,
 			parentSessionRef: record.parentSessionRef,
 			childManager: record.childManager,
-			privateBinding: options.privateBinding,
-			initialContext: options.initialContext,
+			privateBinding: staged.privateBinding,
+			initialContext: staged.initialContext,
 		};
 		const rollbacks: Array<() => Promise<void>> = [];
-		// Checked before every stage invocation and once more right before the
-		// final publish. `terminateManagedSession()` sets `terminationRequested`
-		// when it observes this transaction in flight; this guard is what turns
-		// that request into "no new stage commits and everything already
-		// committed unwinds" instead of racing a live loop past termination.
-		const ensureNotTerminating = () => {
-			if (record.terminationRequested) {
-				throw new Error(`managed session ${record.sessionRef} termination requested during activation`);
-			}
-		};
+		let activationSidecarPublished = false;
 		try {
-			ensureNotTerminating();
-			const binding = await adapter.installProtectedBinding(ctx);
-			rollbacks.push(binding.rollback);
-
-			ensureNotTerminating();
 			const context = await adapter.injectInitialContext(ctx);
 			rollbacks.push(context.rollback);
-
-			ensureNotTerminating();
 			const hub = await adapter.registerWithHub(ctx);
 			rollbacks.push(hub.rollback);
-
-			ensureNotTerminating();
 			const loop = await adapter.createAgentLoop(ctx);
 			rollbacks.push(loop.rollback);
-
-			ensureNotTerminating();
+			if (record.terminationRequested)
+				throw new Error(`managed session ${record.sessionRef} termination requested during activation`);
+			await writeSidecar({
+				...this.#sidecarOf(record, "activating"),
+				ownerRef: hub.value.ownerRef,
+			});
+			activationSidecarPublished = true;
+			if (record.terminationRequested)
+				throw new Error(`managed session ${record.sessionRef} termination requested during activation`);
 			const turn = await adapter.scheduleFirstTurn(ctx, loop.value);
 			rollbacks.push(turn.rollback);
-
-			// Publish `active` only now that every staged effect has committed
-			// AND no termination request landed while the last stage was in flight.
-			ensureNotTerminating();
+			await writeSidecar({
+				...this.#sidecarOf(record, "active"),
+				ownerRef: hub.value.ownerRef,
+			});
 			record.lifecycle = loop.value;
+			record.parkedByHub = undefined;
+			record.notice = undefined;
 			record.ownerRef = hub.value.ownerRef;
 			record.dormant = false;
-			await writeSidecar(this.#sidecarOf(record, "active"));
+			record.staged = undefined;
+			record.stagedBindingRollback = undefined;
 			this.#emitChange();
 		} catch (error) {
-			// Unwind whichever effects committed, most-recently-committed first.
-			// `record` itself was never mutated above, so once every rollback has
-			// run the session is exactly as if activation never started.
-			// Rollback failures are best-effort: swallow them so one can't mask
-			// the original failure or abort unwinding the remaining stages.
-			for (const rollback of rollbacks.reverse()) {
-				await rollback().catch(() => {});
-			}
+			if (activationSidecarPublished) await writeSidecar(this.#sidecarOf(record, "staged")).catch(() => {});
+			for (const rollback of rollbacks.reverse()) await rollback().catch(() => {});
 			throw error;
 		}
 	}
 
-	/** `dormant`/`active` for a session owned by `attemptId`; `absent` if unknown, terminated, or owned by a different attempt. */
+	/** `dormant`/`staged`/`active` for an owned session; `absent` otherwise. */
 	async managedSessionState(sessionRef: string, attemptId: string): Promise<ManagedSessionState> {
 		const record = this.#sessions.get(sessionRef);
 		if (!record || record.attemptId !== attemptId) return "absent";
-		return record.dormant ? "dormant" : "active";
+		return record.dormant ? (record.staged ? "staged" : "dormant") : "active";
 	}
 
-	/**
-	 * Idempotent: settles once, awaiting the injected lifecycle's
-	 * loop-settlement before returning; repeat/concurrent calls await the
-	 * same settlement.
-	 *
-	 * If an activation transaction is in flight (`record.activating`), first
-	 * requests it abort (`terminationRequested`) and awaits its settlement —
-	 * so `#activate` either rolls back everything it staged (session never
-	 * left dormant) or, if it already published `active` before the request
-	 * landed, this proceeds to terminate that real, fully-committed loop.
-	 * Either way `record.lifecycle` and `record.dormant` are fully settled
-	 * before this reads/terminates them, and the record is evicted only
-	 * after that termination itself resolves — never a live, un-terminated,
-	 * unregistered orphan.
-	 */
+	/** Idempotently terminates a child after all in-flight activation work settles. */
 	async terminateManagedSession(sessionRef: string): Promise<void> {
 		const record = this.#sessions.get(sessionRef);
 		if (!record) return;
-		if (record.activating) {
-			record.terminationRequested = true;
-			await record.activating.catch(() => {});
-		}
 		if (!record.terminating) {
-			record.terminating = record.lifecycle.terminate().finally(async () => {
-				await writeSidecar(this.#sidecarOf(record, "terminated")).catch(() => {});
+			record.terminationRequested = true;
+			record.terminating = (async () => {
+				await record.staging?.catch(() => {});
+				await record.activating?.catch(() => {});
+				await record.stagedBindingRollback?.().catch(() => {});
+				await record.lifecycle.terminate();
+				await writeSidecar(this.#sidecarOf(record, "terminated"));
 				this.#sessions.delete(sessionRef);
 				this.#attempts.delete(record.attemptId);
 				this.#emitChange();
-			});
+			})();
 		}
 		await record.terminating;
 	}

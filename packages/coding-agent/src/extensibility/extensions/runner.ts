@@ -486,35 +486,72 @@ export class ExtensionRunner {
 		)) as AgentToolResult<TDetails>;
 	}
 
-	/**
-	 * Trusted managed-session host for THIS session, when one was granted by
-	 * the production composition root (`main.ts`) for a trusted-extension
-	 * session. Undefined for every ordinary extension session — those never
-	 * see `managedSessions`/`currentSessionRef`/`injectContext`/`isPrimarySession`
-	 * on their command contexts.
-	 */
-	#managedSessionHost: ManagedSessionHost | undefined;
-	/**
-	 * Session ref captured at grant time, when this session was the
-	 * runtime's original primary session — `undefined` otherwise.
-	 * `isPrimarySession` on trusted command contexts is derived fresh on
-	 * every context creation by comparing the live
-	 * `sessionManager.getSessionId()` against this ref, so it round-trips
-	 * correctly through `/new` (mints a new id, demoting to non-primary)
-	 * and `/switch` back to the original transcript (restores the original
-	 * id, promoting back to primary) without any imperative bookkeeping.
-	 */
+	#managedSessionAccess:
+		| {
+				host: ManagedSessionHost;
+				isPrimarySession: boolean;
+				protectedBindingProvider?: () => Uint8Array | undefined;
+				currentSessionRef?: string;
+		  }
+		| undefined;
 	#primaryManagedSessionRef: string | undefined;
 
-	/**
-	 * Wires the primary session's `ManagedSessionHost` into this runner's
-	 * trusted command contexts. Called exactly once, by the production
-	 * composition root, for a session created with a non-empty
-	 * `trustedExtensions` allowlist — never for an ordinary extension session.
-	 */
-	grantManagedSessionAccess(host: ManagedSessionHost, options: { isPrimarySession: boolean }): void {
-		this.#managedSessionHost = host;
+	grantManagedSessionAccess(
+		host: ManagedSessionHost,
+		options: {
+			isPrimarySession: boolean;
+			protectedBindingProvider?: () => Uint8Array | undefined;
+			currentSessionRef?: string;
+		},
+	): void {
+		this.#managedSessionAccess = {
+			host,
+			isPrimarySession: options.isPrimarySession,
+			protectedBindingProvider: options.protectedBindingProvider,
+			currentSessionRef: options.currentSessionRef,
+		};
 		this.#primaryManagedSessionRef = options.isPrimarySession ? this.sessionManager.getSessionId() : undefined;
+	}
+	setProtectedBindingProvider(provider: (() => Uint8Array | undefined) | undefined): void {
+		if (this.#managedSessionAccess) this.#managedSessionAccess.protectedBindingProvider = provider;
+	}
+	#createManagedSessionContext(): Partial<ExtensionContext> {
+		const access = this.#managedSessionAccess;
+		if (!access) return {};
+
+		const currentSessionRef = access.currentSessionRef ?? this.sessionManager.getSessionId();
+		const isPrimarySession = this.#primaryManagedSessionRef === currentSessionRef;
+		const rejectPrimaryOnly = () =>
+			Promise.reject<never>(new Error("managed session operation is permitted only for the primary session"));
+
+		return {
+			managedSessions: {
+				createManagedSession: options =>
+					isPrimarySession ? access.host.createManagedSession(options) : rejectPrimaryOnly(),
+				stageManagedSessionBinding: options =>
+					isPrimarySession ? access.host.stageManagedSessionBinding(options) : rejectPrimaryOnly(),
+				activateManagedSession: (sessionRef, attemptId) =>
+					isPrimarySession ? access.host.activateManagedSession(sessionRef, attemptId) : rejectPrimaryOnly(),
+				sendManagedSessionMessage: options =>
+					isPrimarySession ? access.host.sendManagedSessionMessage(options) : rejectPrimaryOnly(),
+				notifyManagedSessionParent: options => {
+					if (isPrimarySession || options.childSessionRef !== currentSessionRef) {
+						return Promise.reject(new Error("managed session parent notification is not permitted"));
+					}
+					return access.host.notifyManagedSessionParent(options);
+				},
+				managedSessionState: (sessionRef, attemptId) =>
+					isPrimarySession ? access.host.managedSessionState(sessionRef, attemptId) : rejectPrimaryOnly(),
+				terminateManagedSession: sessionRef =>
+					isPrimarySession ? access.host.terminateManagedSession(sessionRef) : rejectPrimaryOnly(),
+			},
+			currentSessionRef,
+			isPrimarySession,
+			getProtectedBinding: () => {
+				const binding = access.protectedBindingProvider?.();
+				return binding === undefined ? undefined : new Uint8Array(binding);
+			},
+		};
 	}
 
 	constructor(
@@ -944,7 +981,7 @@ export class ExtensionRunner {
 				commands.set(command.name, command);
 			}
 		}
-		return [...commands.values()];
+		return Array.from(commands.values());
 	}
 
 	getCommandDiagnostics(): Array<{ type: string; message: string; path: string }> {
@@ -954,24 +991,10 @@ export class ExtensionRunner {
 	getCommand(name: string): RegisteredCommand | undefined {
 		for (let index = this.extensions.length - 1; index >= 0; index -= 1) {
 			const command = this.extensions[index]?.commands.get(name);
-			if (command) {
-				return command;
-			}
+			if (command) return command;
 		}
 		return undefined;
 	}
-
-	/**
-	 * Creates an extension context, optionally scoped to a provider request model.
-	 *
-	 * `delegation` wires the same-tool `ctx.invokeTool` for a re-registered built-in: when `toolName`
-	 * names an existing native built-in, the context carries an `invokeTool` that runs it (see
-	 * {@link invokeNativeTool}). The rest inherits the wrapper's own call so a bare
-	 * `ctx.invokeTool(params)` behaves like the outer call — `context` preserves `toolCall`/provider
-	 * metadata, `signal`/`onUpdate` default to the wrapper's own channels so aborting the outer tool
-	 * call stops the native one and native progress still streams, and `depth` bounds recursion per
-	 * call chain. Explicit options passed to `invokeTool` override the inherited `signal`/`onUpdate`.
-	 */
 	createContext(
 		model?: Model,
 		delegation?: {
@@ -983,7 +1006,9 @@ export class ExtensionRunner {
 		},
 	): ExtensionContext {
 		const getModel = model ? () => model : this.#getModel;
+		const trustedContext = this.#createManagedSessionContext();
 		return {
+			...trustedContext,
 			ui: this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
@@ -1010,8 +1035,6 @@ export class ExtensionRunner {
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)
 					? (params, options) =>
 							this.invokeNativeTool(delegation.toolName, params, {
-								// Inherit the wrapper's own channels so a bare `ctx.invokeTool(params)` aborts
-								// and streams with the outer call. Explicit options win.
 								signal: options?.signal ?? delegation.signal,
 								onUpdate: options?.onUpdate ?? delegation.onUpdate,
 								depth: (delegation.depth ?? 0) + 1,
@@ -1020,20 +1043,6 @@ export class ExtensionRunner {
 					: undefined,
 		};
 	}
-
-	/**
-	 * Request a graceful shutdown. Called by extension tools and event handlers.
-	 */
-	shutdown(): void {
-		this.#shutdownHandler();
-	}
-
-	/**
-	 * Clear every timer scheduled through `ctx.setInterval` / `ctx.setTimeout`.
-	 * Called during session teardown so extension background work does not
-	 * outlive the session (a self-scheduling interval would otherwise keep
-	 * firing against a disposed session).
-	 */
 	clearManagedTimers(): void {
 		this.#managedTimers.clearAll();
 	}
@@ -1050,17 +1059,6 @@ export class ExtensionRunner {
 			reload: () => this.#reloadHandler(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 		};
-		const host = this.#managedSessionHost;
-		if (!host) return base;
-		base.managedSessions = {
-			createManagedSession: options => host.createManagedSession(options),
-			deliverManagedSessionBinding: options => host.deliverManagedSessionBinding(options),
-			managedSessionState: (sessionRef, attemptId) => host.managedSessionState(sessionRef, attemptId),
-			terminateManagedSession: sessionRef => host.terminateManagedSession(sessionRef),
-		};
-		base.currentSessionRef = this.sessionManager.getSessionId();
-		base.isPrimarySession = this.#primaryManagedSessionRef === base.currentSessionRef;
-		base.injectContext = (sessionRef, attemptId) => host.steerManagedSession(sessionRef, attemptId);
 		return base;
 	}
 

@@ -31,6 +31,7 @@ export const STATUS_ORDER: Record<AgentStatus, number> = { running: 0, idle: 1, 
 export function managedSessionStatus(state: ManagedSessionRosterState): AgentStatus {
 	switch (state) {
 		case "dormant":
+		case "staged":
 		case "active":
 			return "idle";
 		case "parked":

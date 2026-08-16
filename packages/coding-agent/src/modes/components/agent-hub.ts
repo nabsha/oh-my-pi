@@ -391,13 +391,9 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 			remote: this.#remote,
 			observers: this.#observers,
 			lifecycle: this.#remote ? undefined : this.#lifecycle,
-			// Task 3: managed rows have session:null/status idle, so the generic
-			// lifecycle.ensureLive(id) path above can never find a live session and
-			// silently drops submitted text. Route those rows' submissions through
-			// the Hub's own steer control instead — same private helper `#steerManaged`
-			// used by `steerManagedSession()` below, but rejecting instead of swallowing
-			// so the error surfaces as the viewer's own inline notice.
-			steerManaged: this.#isManaged(id) ? () => this.#steerManaged(id) : undefined,
+			// Managed rows have no AgentLifecycleManager session. Route editor
+			// submissions, including their content, through ManagedSessionHost.
+			steerManaged: this.#isManaged(id) ? content => this.#steerManaged(id, content) : undefined,
 			ui: this.#ui,
 			getTool: this.#getTool,
 			isBuiltInTool: this.#isBuiltInTool,
@@ -1163,31 +1159,29 @@ export class AgentHubOverlayComponent extends Container implements SelectListMou
 		else this.#managedSessions.parkManagedSession(ref.id);
 	}
 
-	/** Steer control: routes to the managed session's live lifecycle; rejects surface as the same inline notice other controls use. */
-	async steerManagedSession(id: string): Promise<void> {
+	/** Route content to a managed session; failures surface through the Hub's inline notice. */
+	async steerManagedSession(id: string, content: string): Promise<void> {
 		try {
-			await this.#steerManaged(id);
+			await this.#steerManaged(id, content);
 		} catch (error) {
 			this.#notice = error instanceof Error ? error.message : String(error);
 			this.#requestRender();
 		}
 	}
 
-	/**
-	 * Throwing core of {@link steerManagedSession}, reused directly by the
-	 * managed-row transcript viewer's `steerManaged` submit callback (see
-	 * `openChat`) so a steer failure surfaces as that viewer's own inline
-	 * notice instead of the Hub roster's — the public wrapper above catches
-	 * for callers (e.g. the roster's Enter-key control) that render
-	 * underneath, not inside, the viewer overlay.
-	 */
-	async #steerManaged(id: string): Promise<void> {
+	/** Throwing delivery core reused by the managed-row transcript viewer. */
+	async #steerManaged(id: string, content: string): Promise<void> {
 		const snapshot = this.#managedSnapshotFor(id);
 		if (!snapshot || !this.#managedSessions) return;
 		if (snapshot.state === "terminated") {
 			throw new Error(`Managed session "${id}" has already terminated — nothing to steer.`);
 		}
-		await this.#managedSessions.steerManagedSession(id, snapshot.attemptId);
+		await this.#managedSessions.sendManagedSessionMessage({
+			sessionRef: id,
+			attemptId: snapshot.attemptId,
+			content,
+			deliverAs: "steer",
+		});
 	}
 
 	#isManaged(id: string): boolean {

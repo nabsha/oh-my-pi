@@ -21,6 +21,14 @@ const privateBinding = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x13, 0x37, 0x42,
 const privateBindingBase64 = Buffer.from(privateBinding).toString("base64");
 const initialContext = "PLAIN-INITIAL-CONTEXT-MARKER-9c21";
 
+async function stageAndActivate(
+	host: Pick<ManagedSessionHost, "stageManagedSessionBinding" | "activateManagedSession">,
+	options: Parameters<ManagedSessionHost["stageManagedSessionBinding"]>[0],
+): Promise<void> {
+	await host.stageManagedSessionBinding(options);
+	await host.activateManagedSession(options.sessionRef, options.attemptId);
+}
+
 const disposeAfter: AgentSession[] = [];
 const authStoragesToClose: AuthStorage[] = [];
 
@@ -118,7 +126,7 @@ class RealAdapter implements ManagedSessionActivationAdapter {
 		const session = this.sessions.get(ctx.sessionRef);
 		if (!session) throw new Error("installProtectedBinding must run before createAgentLoop");
 		const lifecycle: ManagedSessionLifecycle = {
-			prompt: () => Promise.reject(new Error("unused in this test")),
+			sendMessage: () => Promise.reject(new Error("unused in this test")),
 			focus: () => Promise.reject(new Error("unused in this test")),
 			start: () => Promise.reject(new Error("unused in this test")),
 			tool: () => Promise.reject(new Error("unused in this test")),
@@ -190,10 +198,11 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-jsonl",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
-		await host.deliverManagedSessionBinding({
+		await stageAndActivate(host, {
 			sessionRef,
 			attemptId: "attempt-jsonl",
 			privateBinding,
@@ -216,9 +225,10 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-export",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
-		await host.deliverManagedSessionBinding({
+		await stageAndActivate(host, {
 			sessionRef,
 			attemptId: "attempt-export",
 			privateBinding,
@@ -242,9 +252,10 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-messages",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
-		await host.deliverManagedSessionBinding({
+		await stageAndActivate(host, {
 			sessionRef,
 			attemptId: "attempt-messages",
 			privateBinding,
@@ -267,9 +278,10 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-accessor",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
-		await host.deliverManagedSessionBinding({
+		await stageAndActivate(host, {
 			sessionRef,
 			attemptId: "attempt-accessor",
 			privateBinding,
@@ -306,12 +318,13 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-errors",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
 		let caught: unknown;
 		try {
-			await host.deliverManagedSessionBinding({
+			await stageAndActivate(host, {
 				sessionRef,
 				attemptId: "attempt-errors",
 				privateBinding,
@@ -360,11 +373,12 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-logs",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
 		const successLogs = await captureLogs(async () => {
-			await host.deliverManagedSessionBinding({
+			await stageAndActivate(host, {
 				sessionRef,
 				attemptId: "attempt-logs",
 				privateBinding,
@@ -384,17 +398,16 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-logs-fail",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 		const failureLogs = await captureLogs(async () => {
-			await failingHost
-				.deliverManagedSessionBinding({
-					sessionRef: failingRef,
-					attemptId: "attempt-logs-fail",
-					privateBinding,
-					initialContext,
-				})
-				.catch(() => {});
+			await stageAndActivate(failingHost, {
+				sessionRef: failingRef,
+				attemptId: "attempt-logs-fail",
+				privateBinding,
+				initialContext,
+			}).catch(() => {});
 		});
 		for (const line of failureLogs) {
 			expect(line).not.toContain(privateBindingBase64);
@@ -409,9 +422,10 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-hub",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
-		await host.deliverManagedSessionBinding({ sessionRef, attemptId: "attempt-hub", privateBinding, initialContext });
+		await stageAndActivate(host, { sessionRef, attemptId: "attempt-hub", privateBinding, initialContext });
 		disposeAfter.push(adapter.sessions.get(sessionRef)!);
 
 		const hubRow = adapter.hubRows.get(sessionRef);
@@ -432,11 +446,12 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-later-stage",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
 		await expect(
-			host.deliverManagedSessionBinding({
+			stageAndActivate(host, {
 				sessionRef,
 				attemptId: "attempt-later-stage",
 				privateBinding,
@@ -444,15 +459,14 @@ describe("managed-session activation redaction", () => {
 			}),
 		).rejects.toThrow(/injected registerWithHub failure/);
 
-		// injectInitialContext (stage 2) ran and staged the context, but registerWithHub
-		// (stage 3) failed before scheduleFirstTurn (stage 5) ever committed it to disk -
-		// so the child's JSONL must contain neither the initial context nor the binding.
+		// The failed activation rolls context back before it reaches JSONL. The
+		// private binding remains staged in memory for a retry, never serialized.
 		const raw = readChildSessionRawText(tempDir);
 		expect(raw).not.toContain(initialContext);
 		expect(raw).not.toContain(privateBindingBase64);
 		expect(raw).not.toContain(Buffer.from(privateBinding).toString("hex"));
-		expect(adapter.sessions.has(sessionRef)).toBe(false);
-		await expect(host.managedSessionState(sessionRef, "attempt-later-stage")).resolves.toBe("dormant");
+		expect(adapter.sessions.has(sessionRef)).toBe(true);
+		await expect(host.managedSessionState(sessionRef, "attempt-later-stage")).resolves.toBe("staged");
 	});
 
 	it("restoreProtectedBinding rehydrates authority from an owner-only reference, is idempotent, and never re-invokes restore once installed", async () => {
@@ -537,11 +551,12 @@ describe("managed-session activation redaction", () => {
 			parentSessionRef: "parent-1",
 			attemptId: "attempt-empty",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
 		await expect(
-			host.deliverManagedSessionBinding({
+			stageAndActivate(host, {
 				sessionRef,
 				attemptId: "attempt-empty",
 				privateBinding: new Uint8Array(0),

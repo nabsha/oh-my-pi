@@ -49,6 +49,7 @@ describe("ManagedSessionHost", () => {
 			parentSessionRef: "parent-session-1",
 			attemptId: "attempt-1",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
@@ -74,6 +75,7 @@ describe("ManagedSessionHost", () => {
 			parentSessionRef: "parent-session-1",
 			attemptId: "attempt-shared",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
@@ -82,6 +84,7 @@ describe("ManagedSessionHost", () => {
 				parentSessionRef: "parent-session-2",
 				attemptId: "attempt-shared",
 				kind: "yarraway-activity",
+				cwd: tempDir.path(),
 				dormant: true,
 			}),
 		).rejects.toThrow(/attempt-shared/);
@@ -96,12 +99,14 @@ describe("ManagedSessionHost", () => {
 				parentSessionRef: "parent-a",
 				attemptId: "attempt-race",
 				kind: "yarraway-activity",
+				cwd: tempDir.path(),
 				dormant: true,
 			}),
 			host.createManagedSession({
 				parentSessionRef: "parent-b",
 				attemptId: "attempt-race",
 				kind: "yarraway-activity",
+				cwd: tempDir.path(),
 				dormant: true,
 			}),
 		]);
@@ -128,6 +133,7 @@ describe("ManagedSessionHost", () => {
 				parentSessionRef: "parent-c",
 				attemptId: "attempt-race",
 				kind: "yarraway-activity",
+				cwd: tempDir.path(),
 				dormant: true,
 			}),
 		).resolves.toEqual({ sessionRef: expect.any(String) });
@@ -136,7 +142,7 @@ describe("ManagedSessionHost", () => {
 	it("rejects prompt delivery, focus, agent-loop start, and tool execution while dormant", async () => {
 		const lifecycle = new DormantManagedSessionLifecycle();
 
-		await expect(lifecycle.prompt()).rejects.toThrow(/dormant/);
+		await expect(lifecycle.sendMessage("hello", { deliverAs: "steer" })).rejects.toThrow(/dormant/);
 		await expect(lifecycle.focus()).rejects.toThrow(/dormant/);
 		await expect(lifecycle.start()).rejects.toThrow(/dormant/);
 		await expect(lifecycle.tool()).rejects.toThrow(/dormant/);
@@ -150,6 +156,7 @@ describe("ManagedSessionHost", () => {
 			parentSessionRef: "parent-session-1",
 			attemptId: "attempt-owner",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
@@ -165,7 +172,7 @@ describe("ManagedSessionHost", () => {
 		let settledBeforeReturn = false;
 
 		const host = createHost(tempDir, () => ({
-			prompt: () => Promise.reject(new Error("unused")),
+			sendMessage: () => Promise.reject(new Error("unused")),
 			focus: () => Promise.reject(new Error("unused")),
 			start: () => Promise.reject(new Error("unused")),
 			tool: () => Promise.reject(new Error("unused")),
@@ -180,6 +187,7 @@ describe("ManagedSessionHost", () => {
 			parentSessionRef: "parent-session-1",
 			attemptId: "attempt-terminate",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
@@ -209,6 +217,7 @@ describe("ManagedSessionHost", () => {
 			parentSessionRef: "parent-session-1",
 			attemptId: "attempt-binding",
 			kind: "yarraway-activity",
+			cwd: tempDir.path(),
 			dormant: true,
 		});
 
@@ -219,7 +228,7 @@ describe("ManagedSessionHost", () => {
 		const initialContext = "SECRET-INITIAL-CONTEXT-MARKER-4f8c";
 
 		await expect(
-			host.deliverManagedSessionBinding({
+			host.stageManagedSessionBinding({
 				sessionRef,
 				attemptId: "attempt-binding",
 				privateBinding,

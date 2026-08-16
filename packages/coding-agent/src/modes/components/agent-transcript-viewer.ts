@@ -42,16 +42,12 @@ export interface AgentTranscriptViewerDeps {
 	/** Revive+prompt path for messageable local agents. Lazy to avoid touching the global. */
 	lifecycle?: () => AgentLifecycleManager;
 	/**
-	 * Task 3: managed-session steer path. Supplied by AgentHub only for
-	 * managed rows (session:null/status idle) — those rows have no live
-	 * session for `lifecycle().ensureLive()` to find, so `#submit` would
-	 * otherwise silently drop the text. Zero-arg: `ManagedSessionHost`'s
-	 * underlying `ManagedSessionLifecycle.prompt()` is intentionally
-	 * zero-arg (WIP activation gating), so presence alone signals "steer
-	 * this managed row"; there is nothing further to forward. Rejects
-	 * surface as this viewer's own inline notice, same as the generic path.
+	 * Managed-session delivery path. Supplied by AgentHub only for managed
+	 * rows, whose live session is owned by ManagedSessionHost rather than the
+	 * generic AgentLifecycleManager. Rejects surface as this viewer's inline
+	 * notice.
 	 */
-	steerManaged?: () => Promise<void>;
+	steerManaged?: (content: string) => Promise<void>;
 	ui: TUI;
 	getTool?: (name: string) => AgentTool | undefined;
 	/** Whether the active registry entry came from a built-in factory. */
@@ -541,16 +537,13 @@ export class AgentTranscriptViewer implements Component {
 			this.deps.requestRender();
 			return;
 		}
-		// Task 3: managed rows (session:null/status idle) have no live session
-		// for `lifecycle().ensureLive()` to find — route them through the
-		// narrow steer callback AgentHub supplies for managed rows instead of
-		// falling into the generic path below, which would silently drop the
-		// text. Every other row (steerManaged undefined) keeps that path.
+		// Managed rows have no generic lifecycle session. Preserve the submitted
+		// content and route it through the host-backed delivery callback.
 		const steerManaged = this.deps.steerManaged;
 		if (steerManaged) {
 			void (async () => {
 				try {
-					await steerManaged();
+					await steerManaged(trimmed);
 				} catch (error) {
 					this.#notice = error instanceof Error ? error.message : String(error);
 				}
